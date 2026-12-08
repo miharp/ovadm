@@ -44,7 +44,7 @@
 * [`service_status`](#service_status): Report running status of OpenVox Server services
 * [`service_stop`](#service_stop): Stop the puppetserver service
 * [`set_csr_attributes`](#set_csr_attributes): Set pp_role in csr_attributes.yaml (the agent's csr_attributes setting, by default /etc/puppetlabs/puppet/csr_attributes.yaml) so the node's
-* [`sign_csr`](#sign_csr): Sign a pending CSR on the OpenVox CA server
+* [`sign_csr`](#sign_csr): Sign a pending CSR on the OpenVox CA server; already_signed when the CA holds a signed certificate and no request, and a failure otherwise
 * [`topology`](#topology): Report the deployment topology from the primary server: certname and whether it is the CA, the compilers (signed certificates carrying pp_rol
 * [`wait_until_service_ready`](#wait_until_service_ready): Poll until puppetserver responds on port 8140, and with puppetdb=true until OpenVoxDB responds on its plain-text port as well, or a timeout e
 
@@ -687,7 +687,7 @@ Value to embed as the pp_role certificate extension (e.g. openvox_compiler): let
 
 ### <a name="sign_csr"></a>`sign_csr`
 
-Sign a pending CSR on the OpenVox CA server
+Sign a pending CSR on the OpenVox CA server; already_signed when the CA holds a signed certificate and no request, and a failure otherwise
 
 **Supports noop?** false
 
@@ -697,7 +697,7 @@ Sign a pending CSR on the OpenVox CA server
 
 Data type: `String[1]`
 
-The certificate name to sign
+The certname to sign: letters, digits and _ . -
 
 ### <a name="topology"></a>`topology`
 

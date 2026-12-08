@@ -184,6 +184,22 @@ Fix the host and run the plan again with that host alone. The prechecks are
 the exception: they run before anything is changed, and a host that fails
 them stops the plan, since nothing has been started yet.
 
+The signing step fails in two more cases, and says which:
+
+- **The CA holds the request and did not sign it.** The usual reason is a
+  request that asks for alternative names (`dns_alt_names` in the host's
+  `puppet.conf`) or authorization extensions, which the CA signs only when
+  its `ca.conf` allows them. The message lists what the request asks for;
+  the CA's own reason is in
+  `/var/log/puppetlabs/puppetserver/puppetserver.log` on the server. Either
+  allow it on the CA and run the plan again, or change the host, delete the
+  request on the server with `puppetserver ca clean --certname <certname>`,
+  and run the plan again. The CA keeps the request it refused until it is
+  deleted, so changing the host alone is not enough.
+- **The certificate the CA holds for the name is revoked.** The CA refuses a
+  new request under a revoked name. Delete the certificate first, as under
+  [Removing an agent](#removing-an-agent).
+
 ## Removing an agent
 
 ovadm has no `remove_agent` plan. Clean the certificate on the server so the

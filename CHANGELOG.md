@@ -5,6 +5,26 @@ Notable changes to ovadm are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html) — while ovadm is in
 0.x, a minor version may carry breaking changes.
 
+## [Unreleased]
+
+### Fixed
+
+- `ovadm::sign_csr` no longer reports `already_signed` for a certificate
+  the CA did not sign. When signing failed, the task looked for the certname
+  in the output of `puppetserver ca list --all`, which also lists the
+  requests still waiting and the revoked certificates. A request the CA
+  refused to sign (one asking for alternative names the CA does not allow,
+  for example) therefore counted as signed, and `ovadm::add_agent` and
+  `ovadm::add_compiler` went on to an agent run that could only fail. The
+  task now asks the CA what it holds under the name: a signed certificate
+  with no request waiting is `already_signed`, and a waiting request, a
+  revoked certificate or no trace of the name fails the task, with what the
+  CA answered and what to do next (#128).
+- `ovadm::sign_csr` matches the whole certname. It was used as a regular
+  expression, so `web1.example.com` also matched `web1-example.com`. A
+  value that is not a certname (an option, a list of names) is refused
+  before the CA is called (#128).
+
 ## [0.16.0] - 2026-11-26
 
 ### Added

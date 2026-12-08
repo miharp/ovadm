@@ -111,7 +111,7 @@ Tasks are the atomic operations that plans compose. The following are implemente
 |------|-------------|-------|
 | `ovadm::set_csr_attributes` | Set the `pp_role` extension in `csr_attributes.yaml`, keeping the rest of an existing file | Must run before first agent run or puppetserver start |
 | `ovadm::ca_setup` | Create the CA with `puppetserver ca setup` (root + intermediate, 15 years) | Must run before first puppetserver start; skipped when `ca_crt.pem` exists |
-| `ovadm::sign_csr` | Sign a pending CSR on the CA; handles already-signed gracefully | |
+| `ovadm::sign_csr` | Sign a pending CSR on the CA; `already_signed` when the CA holds a signed certificate and no request, a failure for a refused request or a revoked certificate | |
 | `ovadm::configure_ca_renewal` | Set `allow-auto-renewal` / `auto-renewal-cert-ttl` in `ca.conf` | Run before first puppetserver start; opt-in via `ovadm::install` `enable_cert_auto_renewal` |
 | `ovadm::ca_expiry` | Report when the CA certificates, the CRLs, the host's copy of the CA and its own certificate expire, and whether the CA can be extended on this host | Read-only, any host; `ovadm::status` and `ovadm::extend_ca` |
 | `ovadm::ca_extend` | Re-sign the CA certificates and the CA's CRLs with a later expiry and nothing else changed | The CA host, puppetserver stopped; both CA layouts, expired or not; supports `--noop` |
