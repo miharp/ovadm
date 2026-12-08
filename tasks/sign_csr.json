@@ -1,9 +1,9 @@
 {
-  "description": "Sign a pending CSR on the OpenVox CA server",
+  "description": "Sign a pending CSR on the OpenVox CA server; already_signed when the CA holds a signed certificate and no request, and a failure otherwise",
   "input_method": "environment",
   "parameters": {
     "certname": {
-      "description": "The certificate name to sign",
+      "description": "The certname to sign: letters, digits and _ . -",
       "type": "String[1]"
     }
   },
