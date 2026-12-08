@@ -19,11 +19,11 @@ Notable changes to ovadm are recorded here. The format follows
   task now asks the CA what it holds under the name: a signed certificate
   with no request waiting is `already_signed`, and a waiting request, a
   revoked certificate or no trace of the name fails the task, with what the
-  CA answered and what to do next.
+  CA answered and what to do next (#128).
 - `ovadm::sign_csr` matches the whole certname. It was used as a regular
   expression, so `web1.example.com` also matched `web1-example.com`. A
   value that is not a certname (an option, a list of names) is refused
-  before the CA is called.
+  before the CA is called (#128).
 
 ## [0.16.0] - 2026-11-26
 
