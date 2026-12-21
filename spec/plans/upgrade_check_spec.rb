@@ -16,6 +16,7 @@ describe 'ovadm::upgrade_check' do
       'platform' => 'Ubuntu 24.04.1 LTS', 'checks' => checks }
   end
 
+  # What the task reports of the host itself.
   let(:mixed) do
     task_result(
       [
@@ -28,25 +29,57 @@ describe 'ovadm::upgrade_check' do
     )
   end
 
-  it 'runs the task on the server and returns what it reported' do
-    expect_task('ovadm::upgrade_check').with_targets([server]).with_params({}).always_return(mixed)
+  # What it reports of the code in the environments.
+  let(:code) do
+    task_result(
+      [
+        a_check('module_metadata', 'warn', '1 module of 40 in 2 environments has a metadata.json that does not admit OpenVox 9.',
+                items: ['puppetlabs-apt 9.4.0: puppet >= 7.0.0 < 9.0.0 (production, staging)'], anchor: 'test-then-upgrade'),
+        a_check('ruby_code', 'info', 'None of the known patterns in 212 Ruby files.', anchor: 'review-ruby-code-for-ruby-40'),
+      ]
+    )
+  end
+
+  # The task is run twice, and told apart by its scope.
+  def stub_task(host: mixed, in_code: code, params: {})
+    allow_task('ovadm::upgrade_check').with_params(params.merge('scope' => 'host')).always_return(host)
+    allow_task('ovadm::upgrade_check').with_params(params.merge('scope' => 'code')).always_return(in_code)
+  end
+
+  it 'checks the host and the code, and returns what the task reported of each' do
+    expect_task('ovadm::upgrade_check').with_targets([server]).with_params({ 'scope' => 'host' }).be_called_times(1).always_return(mixed)
+    expect_task('ovadm::upgrade_check').with_targets([server]).with_params({ 'scope' => 'code' }).be_called_times(1).always_return(code)
 
     result = run_plan('ovadm::upgrade_check', { 'server_host' => server })
     expect(result).to be_ok
-    expect(result.value.keys).to contain_exactly('ovadm_version', 'upgrade_check')
+    expect(result.value.keys).to contain_exactly('ovadm_version', 'upgrade_check', 'code_check')
     expect(result.value['upgrade_check'].first.value['checks'].length).to eq(4)
+    expect(result.value['code_check'].first.value['checks'].length).to eq(2)
   end
 
-  it 'checks the compilers too' do
-    expect_task('ovadm::upgrade_check').with_targets([server, compiler]).always_return(mixed)
+  it 'checks the compilers too, and scans the code on the server only' do
+    expect_task('ovadm::upgrade_check').with_targets([server, compiler]).with_params({ 'scope' => 'host' }).always_return(mixed)
+    expect_task('ovadm::upgrade_check').with_targets([server]).with_params({ 'scope' => 'code' }).always_return(code)
     expect_out_message.with_params("=== #{server}: openvox-server 8.13.0-1 to OpenVox 9 ===")
     expect_out_message.with_params("=== #{compiler}: openvox-server 8.13.0-1 to OpenVox 9 ===")
+    expect_out_message.with_params('  ! module_metadata: 1 module of 40 in 2 environments has a metadata.json that does not admit OpenVox 9.').be_called_times(1)
 
     expect(run_plan('ovadm::upgrade_check', { 'server_host' => server, 'compiler_hosts' => [compiler] })).to be_ok
   end
 
+  it 'does not scan the code with skip_code_scan' do
+    expect_task('ovadm::upgrade_check').with_params({ 'scope' => 'host' }).be_called_times(1).always_return(mixed)
+    expect_task('ovadm::upgrade_check').with_params({ 'scope' => 'code' }).not_be_called
+    expect_out_message.with_params('  1 to review, 1 skipped, 2 passed')
+
+    result = run_plan('ovadm::upgrade_check', { 'server_host' => server, 'skip_code_scan' => true })
+    expect(result).to be_ok
+    expect(result.value['code_check']).to be_nil
+  end
+
   it 'passes the major on when one is given' do
-    expect_task('ovadm::upgrade_check').with_params({ 'ovox_major' => 9 }).always_return(mixed)
+    expect_task('ovadm::upgrade_check').with_params({ 'ovox_major' => 9, 'scope' => 'host' }).always_return(mixed)
+    expect_task('ovadm::upgrade_check').with_params({ 'ovox_major' => 9, 'scope' => 'code' }).always_return(code)
 
     expect(run_plan('ovadm::upgrade_check', { 'server_host' => server, 'ovox_major' => 9 })).to be_ok
   end
@@ -56,34 +89,39 @@ describe 'ovadm::upgrade_check' do
     expect(result).not_to be_ok
   end
 
-  it 'prints each check with its mark' do
-    allow_task('ovadm::upgrade_check').always_return(mixed)
+  it 'prints each check with its mark, the code after the host' do
+    stub_task
     expect_out_message.with_params('  ✓ server_packages: OpenVox Server 9 packages are built for Ubuntu 24.04.1 LTS.')
     expect_out_message.with_params('  ! removed_settings: /etc/puppetlabs/puppet/puppet.conf sets 1 setting that OpenVox 9 removes.')
     expect_out_message.with_params('  - deprecation_warnings: Could not read /var/log/puppetlabs/puppetserver/puppetserver.log.')
+    expect_out_message.with_params('  ! module_metadata: 1 module of 40 in 2 environments has a metadata.json that does not admit OpenVox 9.')
+    expect_out_message.with_params('  i ruby_code: None of the known patterns in 212 Ruby files.')
 
     expect(run_plan('ovadm::upgrade_check', { 'server_host' => server })).to be_ok
   end
 
   it 'prints what a check found and where the guide explains it' do
-    allow_task('ovadm::upgrade_check').always_return(mixed)
+    stub_task
     expect_out_message.with_params('      pluginsync in [main], line 3')
     expect_out_message.with_params("      See #{guide}#removed-settings")
+    expect_out_message.with_params('      puppetlabs-apt 9.4.0: puppet >= 7.0.0 < 9.0.0 (production, staging)')
+    expect_out_message.with_params("      See #{guide}#test-then-upgrade")
 
     expect(run_plan('ovadm::upgrade_check', { 'server_host' => server })).to be_ok
   end
 
   it 'links the guide for warnings and failures only' do
-    allow_task('ovadm::upgrade_check').always_return(mixed)
+    stub_task
     expect_out_message.with_params("      See #{guide}#before-you-upgrade").be_called_times(0)
     expect_out_message.with_params("      See #{guide}#reinstall-gems-added-to-the-agents-ruby").be_called_times(0)
+    expect_out_message.with_params("      See #{guide}#review-ruby-code-for-ruby-40").be_called_times(0)
 
     expect(run_plan('ovadm::upgrade_check', { 'server_host' => server })).to be_ok
   end
 
-  it 'counts the results, the worst first' do
-    allow_task('ovadm::upgrade_check').always_return(mixed)
-    expect_out_message.with_params('  1 to review, 1 skipped, 2 passed')
+  it 'counts the results of both, the worst first' do
+    stub_task
+    expect_out_message.with_params('  2 to review, 1 skipped, 2 passed, 1 for information')
 
     expect(run_plan('ovadm::upgrade_check', { 'server_host' => server })).to be_ok
   end
@@ -92,7 +130,7 @@ describe 'ovadm::upgrade_check' do
     failed = task_result(
       [a_check('server_packages', 'fail', 'No OpenVox Server 9 packages are built for Debian GNU/Linux 12 (bookworm).')], status: 'fail'
     )
-    allow_task('ovadm::upgrade_check').always_return(failed)
+    stub_task(host: failed, in_code: task_result([], status: 'pass'))
     expect_out_message.with_params('  ✗ server_packages: No OpenVox Server 9 packages are built for Debian GNU/Linux 12 (bookworm).')
     expect_out_message.with_params("      See #{guide}#before-you-upgrade")
     expect_out_message.with_params('  1 failed')
@@ -103,9 +141,8 @@ describe 'ovadm::upgrade_check' do
   end
 
   it 'says so when OpenVox Server is not installed' do
-    allow_task('ovadm::upgrade_check').always_return(
-      { 'status' => 'not_installed', 'package' => nil, 'installed_version' => nil, 'ovox_major' => nil, 'platform' => nil, 'checks' => [] }
-    )
+    absent = { 'status' => 'not_installed', 'package' => nil, 'installed_version' => nil, 'ovox_major' => nil, 'platform' => nil, 'checks' => [] }
+    stub_task(host: absent, in_code: absent)
     expect_out_message.with_params("=== #{server} ===")
     expect_out_message.with_params('  ✗ OpenVox Server is not installed')
 

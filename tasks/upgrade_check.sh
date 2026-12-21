@@ -22,10 +22,10 @@ fi
 
 settings=''
 if command -v puppet >/dev/null 2>&1; then
-  settings=$(puppet config print config reportdir --section server 2>/dev/null || true)
+  settings=$(puppet config print config reportdir codedir environmentpath basemodulepath default_manifest disable_per_environment_manifest --section server 2>/dev/null || true)
 fi
 
-PUPPET_SETTINGS="$settings" OVOX_MAJOR="${PT_ovox_major:-}" "$RUBY" <<'RUBY'
+PUPPET_SETTINGS="$settings" OVOX_MAJOR="${PT_ovox_major:-}" SCOPE="${PT_scope:-all}" "$RUBY" <<'RUBY'
 require 'json'
 require 'open3'
 require 'set'
@@ -42,6 +42,27 @@ UPGRADES = {
     no_server_platforms: ['el 7', 'amazon 2', 'fedora 42', 'debian 11', 'debian 12', 'ubuntu 25.04'],
     removed_settings: %w[configprint pluginsync data_binding_terminus environment_data_provider],
     reports_default: 'none',
+    # Ruby the new major no longer runs as before, found by pattern in the
+    # modules' lib directories. Each is `what` to print, where %s is what
+    # the `match` on a line captured; a file that matches `unless_file`
+    # anywhere is left alone.
+    ruby_code: [
+      { what: 'open with a pipe no longer runs a command',
+        match: /(?:(?<![\w.])|Kernel\.)open\s*\(?\s*["']\s*\|/ },
+      { what: 'requires %s, which no longer comes with the agent',
+        match: %r{\A\s*require\s*\(?\s*["'](base64|multi_json|cgi(?:/(?!escape["'])[\w/]+)?)["']} },
+      { what: 'Net::HTTP no longer sets a Content-Type for a request with a body, and this file sets none',
+        match: /Net::HTTP(?:::(?:Post|Put|Patch)\.new|\.(?:post|put|patch)\s*\()/,
+        unless_file: /content[-_]type/i },
+    ],
+    fact_code: [
+      { what: 'this call is deprecated, use Facter::Core::Execution.execute or .which',
+        match: /Facter::(?:Core::Execution\.exec|Util::Resolution\.(?:exec|which))\b/ },
+      { what: 'time_limit and limit are deprecated, use timeout',
+        match: /execut\w*\b.*(?<![\w:])(?::?time_limit|:?limit)\s*(?:=>|:(?!:))/ },
+      { what: 'the ldapname option is removed, and the fact resolves to nothing',
+        match: /:ldapname\b|\bldapname\s*(?:=>|:(?!:))/ },
+    ],
   },
 }.freeze
 
@@ -52,6 +73,7 @@ AGENT_GEMS   = '/opt/puppetlabs/puppet/lib/ruby/gems/*/specifications/*.gemspec'
 SERVER_GEMS  = '/opt/puppetlabs/server/data/puppetserver/jruby-gems/specifications/*.gemspec'
 REPORT_DAYS  = 7
 MAX_MESSAGES = 20
+MAX_ITEMS    = 100
 
 def run(*cmd)
   out, _err, status = Open3.capture3(*cmd)
@@ -175,12 +197,110 @@ def plural(count, noun)
   "#{count} #{noun}#{'s' unless count == 1}"
 end
 
+# Whether a metadata.json version requirement such as ">= 7.0.0 < 9.0.0",
+# "8.x" or ">= 8.19.0 < 10.0.0" admits any release of a major: whether the
+# range it describes and the range of the major overlap. A requirement that
+# cannot be read is taken to admit it.
+def admits_major?(requirement, major)
+  return true if requirement.to_s.strip.empty?
+
+  version = ->(segments) { Gem::Version.new(segments.join('.')) }
+  next_after = ->(segments) { version.call(segments[0...-1] + [segments.last.to_i + 1]) }
+  requirement.to_s.split('||').any? do |part|
+    part = part.sub(/\A\s*(\S+)\s+-\s+(\S+)\s*\z/, '>= \1 <= \2').gsub(/(\d)[-+][0-9A-Za-z.-]+/, '\1')
+    tokens = part.scan(/(>=|<=|~>|>|<|=)?\s*v?([0-9xX*]+(?:\.[0-9xX*]+){0,2})/)
+    next true if tokens.empty?
+
+    # The major is [low, high), and each comparator can only narrow it.
+    low  = [version.call([major, 0, 0]), true]
+    high = [version.call([major + 1, 0, 0]), false]
+    from  = ->(bound, inclusive) { low = [bound, inclusive] if bound > low[0] || (bound == low[0] && !inclusive) }
+    up_to = ->(bound, inclusive) { high = [bound, inclusive] if bound < high[0] || (bound == high[0] && !inclusive) }
+
+    tokens.each do |operator, text|
+      fixed = text.split('.').take_while { |segment| segment.match?(/\A\d+\z/) }
+      next if fixed.empty?
+
+      # "8.x", "8.5.x" and a bare "8" or "8.5" stand for every release
+      # that starts that way.
+      partial = fixed.length < text.split('.').length || (operator.nil? && fixed.length < 3)
+      exact = version.call(fixed)
+      case operator
+      when '>=' then from.call(exact, true)
+      when '>'  then partial ? from.call(next_after.call(fixed), true) : from.call(exact, false)
+      when '<'  then up_to.call(exact, false)
+      when '<=' then partial ? up_to.call(next_after.call(fixed), false) : up_to.call(exact, true)
+      when '~>'
+        from.call(exact, true)
+        up_to.call(next_after.call(fixed.length > 1 ? fixed[0...-1] : fixed), false)
+      else
+        from.call(exact, true)
+        partial ? up_to.call(next_after.call(fixed), false) : up_to.call(exact, true)
+      end
+    end
+    low[0] < high[0] || (low[0] == high[0] && low[1] && high[1])
+  end
+rescue ArgumentError
+  true
+end
+
+# "(production)", "(production, staging and 4 more)": where a finding is.
+def places(labels)
+  labels = labels.uniq
+  shown = labels.first(3).join(', ')
+  labels.size > 3 ? "(#{shown} and #{labels.size - 3} more)" : "(#{shown})"
+end
+
+# A value from environment.conf with the three settings Puppet fills in
+# there. Anything else that starts with a dollar sign stays as it is.
+def interpolate(value, known)
+  value.gsub(/\$\{?(basemodulepath|environment|codedir)\b\}?/) { known[Regexp.last_match(1)] }
+end
+
+# The directories that hold modules, in groups: one for each environment,
+# named after it, with the directories of its modulepath that are its own
+# and its main manifest, and one for each directory of the basemodulepath,
+# named by its path. `paths` is what puppet says of codedir,
+# environmentpath, basemodulepath, default_manifest and
+# disable_per_environment_manifest.
+def module_groups(paths)
+  base = paths['basemodulepath'].split(':').reject(&:empty?)
+  groups = paths['environmentpath'].split(':').reject(&:empty?).flat_map do |dir|
+    Dir.glob(File.join(dir, '*')).select { |env| File.directory?(env) }.sort.map do |env|
+      conf = (read_lines(File.join(env, 'environment.conf')) || []).each_with_object({}) do |line, memo|
+        match = line.match(/\A\s*(modulepath|manifest)\s*=\s*(.+?)\s*\z/)
+        memo[match[1]] = match[2] if match
+      end
+      known = paths.merge('environment' => File.basename(env))
+      own = interpolate(conf['modulepath'] || 'modules', known).split(':').reject(&:empty?).map { |entry| File.expand_path(entry, env) }.uniq - base
+      manifest = paths['disable_per_environment_manifest'] == 'true' ? nil : conf['manifest']
+      manifest = File.expand_path(interpolate(manifest || paths['default_manifest'], known), env)
+      { label: File.basename(env), root: env, moduledirs: own, manifest: manifest, base: false }
+    end
+  end
+  groups + base.map { |dir| { label: dir, root: File.dirname(dir), moduledirs: [dir], base: true } }
+end
+
 settings = ENV.fetch('PUPPET_SETTINGS', '').lines.each_with_object({}) do |line, memo|
   key, value = line.split('=', 2)
   memo[key.strip] = value.strip unless value.nil? || value.strip.empty?
 end
 conf_path = settings['config'] || '/etc/puppetlabs/puppet/puppet.conf'
 reportdir = settings['reportdir'] || '/opt/puppetlabs/server/data/puppetserver/reports'
+# Where the code is, as puppet says or as packaged.
+code_paths = {
+  'codedir' => '/etc/puppetlabs/code',
+  'environmentpath' => '/etc/puppetlabs/code/environments',
+  'basemodulepath' => '/etc/puppetlabs/code/modules:/opt/puppetlabs/puppet/modules',
+  'default_manifest' => './manifests',
+  'disable_per_environment_manifest' => 'false',
+}.to_h { |name, packaged| [name, settings[name] || packaged] }
+environmentpath = code_paths['environmentpath']
+basemodulepath  = code_paths['basemodulepath']
+
+# 'host' is what each server and compiler has of its own, 'code' the
+# environments, which the compilers have a copy of.
+scope = ENV.fetch('SCOPE', 'all')
 
 result = { 'status' => 'not_installed', 'package' => nil, 'installed_version' => nil, 'ovox_major' => nil, 'platform' => nil, 'checks' => [] }
 finish = lambda do |extra = {}|
@@ -217,191 +337,307 @@ add = lambda do |name, status, detail, anchor: nil, items: []|
               'guide' => anchor ? "#{guide}##{anchor}" : guide }
 end
 
-# The rest is written for a server on the major before the target.
+# The rest is written for a server on the major before the target. The
+# one check that says so belongs to the host.
 if server_major >= target
-  add.call('installed_version', 'pass', "#{server_pkg} #{server_version} is already on #{target} or newer. Nothing to check.")
+  add.call('installed_version', 'pass', "#{server_pkg} #{server_version} is already on #{target} or newer. Nothing to check.") unless scope == 'code'
   finish.call('status' => 'pass', 'checks' => checks)
 elsif server_major != from
-  add.call('installed_version', 'fail',
-           "#{server_pkg} #{server_version} is installed, and these checks are for a server on #{from}. Upgrade to the latest #{from}.x first.",
-           anchor: 'before-you-upgrade')
+  unless scope == 'code'
+    add.call('installed_version', 'fail',
+             "#{server_pkg} #{server_version} is installed, and these checks are for a server on #{from}. Upgrade to the latest #{from}.x first.",
+             anchor: 'before-you-upgrade')
+  end
   finish.call('status' => 'fail', 'checks' => checks)
 end
 
-# 1. Packages for this platform.
-if data[:no_server_platforms].include?(platform_key)
-  add.call('server_packages', 'fail',
-           "No OpenVox Server #{target} packages are built for #{platform_name}. Move the server to a supported platform before the upgrade.",
-           anchor: 'before-you-upgrade')
-elsif data[:server_platforms].include?(platform_key)
-  add.call('server_packages', 'pass', "OpenVox Server #{target} packages are built for #{platform_name}.", anchor: 'before-you-upgrade')
-else
-  add.call('server_packages', 'warn',
-           "ovadm does not know whether OpenVox Server #{target} packages are built for #{platform_name}. Check the supported platforms page.",
-           anchor: 'before-you-upgrade')
-end
-
-# 2. On the latest release of the current major.
-installed = PACKAGES.each_with_object({}) do |pkg, memo|
-  version = pkg == server_pkg ? server_version : installed_version(pkg)
-  memo[pkg] = version if version
-end
-installed[server_pkg] ||= server_version
-offered = candidates(installed.keys)
-if offered.nil?
-  add.call('latest_release', 'skip', "Could not ask the package manager what the repositories offer, so cannot tell whether this is the latest #{from}.x release.",
-           anchor: 'before-you-upgrade')
-else
-  behind = []
-  other_major = []
-  unknown = []
-  installed.each do |pkg, version|
-    candidate = offered[pkg]
-    unknown << pkg if candidate == false
-    next unless candidate && newer?(candidate, version)
-
-    if major(candidate) == major(version)
-      behind << "#{pkg} #{version} is installed, #{candidate} is available"
-    else
-      other_major << "#{pkg} #{version} is installed, the repository offers #{candidate}"
-    end
+if scope != 'code'
+  # 1. Packages for this platform.
+  if data[:no_server_platforms].include?(platform_key)
+    add.call('server_packages', 'fail',
+             "No OpenVox Server #{target} packages are built for #{platform_name}. Move the server to a supported platform before the upgrade.",
+             anchor: 'before-you-upgrade')
+  elsif data[:server_platforms].include?(platform_key)
+    add.call('server_packages', 'pass', "OpenVox Server #{target} packages are built for #{platform_name}.", anchor: 'before-you-upgrade')
+  else
+    add.call('server_packages', 'warn',
+             "ovadm does not know whether OpenVox Server #{target} packages are built for #{platform_name}. Check the supported platforms page.",
+             anchor: 'before-you-upgrade')
   end
-  source = DEB ? ' (apt data as of the last apt-get update)' : ''
-  if behind.any?
-    add.call('latest_release', 'warn',
-             "Not on the latest #{from}.x release#{source}. Upgrade to it first: what #{target} removes may only log a deprecation warning there.",
-             anchor: 'before-you-upgrade', items: behind)
-  elsif other_major.any?
-    add.call('latest_release', 'skip', "The configured repository is for another major version, so cannot tell whether this is the latest #{from}.x release.",
-             anchor: 'before-you-upgrade', items: other_major)
-  elsif unknown.any?
-    add.call('latest_release', 'skip',
-             "The package manager did not say what the repositories offer for #{unknown.join(', ')}, so cannot tell whether this is the latest #{from}.x release.",
+
+  # 2. On the latest release of the current major.
+  installed = PACKAGES.each_with_object({}) do |pkg, memo|
+    version = pkg == server_pkg ? server_version : installed_version(pkg)
+    memo[pkg] = version if version
+  end
+  installed[server_pkg] ||= server_version
+  offered = candidates(installed.keys)
+  if offered.nil?
+    add.call('latest_release', 'skip', "Could not ask the package manager what the repositories offer, so cannot tell whether this is the latest #{from}.x release.",
              anchor: 'before-you-upgrade')
   else
-    add.call('latest_release', 'pass', "The repositories offer nothing newer than #{server_pkg} #{server_version}#{source}.", anchor: 'before-you-upgrade')
-  end
-end
+    behind = []
+    other_major = []
+    unknown = []
+    installed.each do |pkg, version|
+      candidate = offered[pkg]
+      unknown << pkg if candidate == false
+      next unless candidate && newer?(candidate, version)
 
-# 3. Settings the target no longer has.
-conf = puppet_conf(conf_path)
-if conf.nil?
-  add.call('removed_settings', 'skip', "Could not read #{conf_path}.", anchor: 'removed-settings')
-else
-  found = conf.select { |_, setting, _, _| data[:removed_settings].include?(setting) }
-              .map { |section, setting, _, line| "#{setting} in [#{section}], line #{line}" }
-  if found.any?
-    add.call('removed_settings', 'warn',
-             "#{conf_path} sets #{plural(found.size, 'setting')} that OpenVox #{target} removes, and then ignores without a message.",
-             anchor: 'removed-settings', items: found)
-  else
-    add.call('removed_settings', 'pass', "#{conf_path} sets nothing that OpenVox #{target} removes.", anchor: 'removed-settings')
-  end
-end
-
-# 4. A modified auth.conf keeps the rules it has.
-# A file that differs is a line of flags and a path, and rpm exits non-zero
-# for it. A command that failed exits non-zero with no such line.
-verify, verify_code = DEB ? run('dpkg', '-V', server_pkg) : run('rpm', '-V', server_pkg)
-differing = verify.to_s.lines.map(&:split).select do |fields|
-  fields.first.to_s.match?(/\A(missing|[.?SM5DLUGTP]{8,9})\z/) && fields.last.to_s.start_with?('/')
-end
-if verify.nil? || (!verify_code&.zero? && differing.empty?)
-  add.call('auth_conf', 'skip', "Could not verify #{AUTH_CONF} against the #{server_pkg} package.", anchor: 'server-and-openvoxdb-changes')
-else
-  line = differing.find { |fields| fields.last == AUTH_CONF }
-  if line.nil? || (line.first != 'missing' && line.first[2] != '5')
-    add.call('auth_conf', 'pass', "#{AUTH_CONF} is the packaged file, so the upgrade replaces it with the OpenVox Server #{target} rules.",
-             anchor: 'server-and-openvoxdb-changes')
-  elsif line.first == 'missing'
-    add.call('auth_conf', 'warn', "#{AUTH_CONF} is missing.", anchor: 'server-and-openvoxdb-changes')
-  else
-    beside = DEB ? 'auth.conf.dpkg-dist' : 'auth.conf.rpmnew'
-    add.call('auth_conf', 'warn',
-             "#{AUTH_CONF} differs from the packaged file. The upgrade keeps it, with its OpenVox Server #{from} rules, and puts the new file beside it as #{beside}. Carry the rule changes over after the upgrade, or in the module that manages the file.",
-             anchor: 'server-and-openvoxdb-changes')
-  end
-end
-
-# 5. Report files, when the default for `reports` changes.
-if data[:reports_default]
-  anchor = 'report-storage-is-now-opt-in'
-  set = (conf || []).select { |section, setting, _, _| setting == 'reports' && %w[main server master].include?(section) }
-  if conf.nil?
-    add.call('report_storage', 'skip', "Could not read #{conf_path}.", anchor: anchor)
-  elsif set.any?
-    add.call('report_storage', 'pass', "reports = #{set.last[2]} is set in #{conf_path} and keeps its value.", anchor: anchor)
-  else
-    cutoff = Time.now - (REPORT_DAYS * 86_400)
-    recent = Dir.glob(File.join(reportdir, '*')).select { |dir| File.directory?(dir) && File.mtime(dir) > cutoff }
-    if recent.any?
-      add.call('report_storage', 'warn',
-               "reports is not set, and #{reportdir} has reports from #{plural(recent.size, 'node')} in the last #{REPORT_DAYS} days. The default changes to #{data[:reports_default]}, so OpenVox #{target} stops writing them. Set reports = store in #{conf_path} to keep them.",
-               anchor: anchor)
+      if major(candidate) == major(version)
+        behind << "#{pkg} #{version} is installed, #{candidate} is available"
+      else
+        other_major << "#{pkg} #{version} is installed, the repository offers #{candidate}"
+      end
+    end
+    source = DEB ? ' (apt data as of the last apt-get update)' : ''
+    if behind.any?
+      add.call('latest_release', 'warn',
+               "Not on the latest #{from}.x release#{source}. Upgrade to it first: what #{target} removes may only log a deprecation warning there.",
+               anchor: 'before-you-upgrade', items: behind)
+    elsif other_major.any?
+      add.call('latest_release', 'skip', "The configured repository is for another major version, so cannot tell whether this is the latest #{from}.x release.",
+               anchor: 'before-you-upgrade', items: other_major)
+    elsif unknown.any?
+      add.call('latest_release', 'skip',
+               "The package manager did not say what the repositories offer for #{unknown.join(', ')}, so cannot tell whether this is the latest #{from}.x release.",
+               anchor: 'before-you-upgrade')
     else
-      add.call('report_storage', 'pass', "reports is not set, and nothing was written to #{reportdir} in the last #{REPORT_DAYS} days.", anchor: anchor)
+      add.call('latest_release', 'pass', "The repositories offer nothing newer than #{server_pkg} #{server_version}#{source}.", anchor: 'before-you-upgrade')
     end
   end
-end
 
-# 6. Deprecation warnings the server has logged.
-if File.readable?(SERVER_LOG)
-  total = 0
-  messages = Hash.new(0)
-  File.foreach(SERVER_LOG, encoding: 'UTF-8') do |raw|
-    line = raw.scrub
-    next unless line.match?(/deprecat/i)
-
-    total += 1
-    # Without the timestamp, the level and the thread, the same warning
-    # from two requests is one message.
-    message = line.sub(/\A\S+\s+(?:[A-Z]+\s+)?(?:\[[^\]]*\]\s+)*/, '').strip[0, 300]
-    messages[message] += 1 if messages.key?(message) || messages.size < 500
-  end
-  if total.positive?
-    top = messages.sort_by { |message, count| [-count, message] }.first(MAX_MESSAGES).map { |message, count| "#{count}x #{message}" }
-    shown = messages.size > MAX_MESSAGES ? ", the #{MAX_MESSAGES} most frequent below" : ''
-    add.call('deprecation_warnings', 'warn',
-             "Deprecation warnings in #{SERVER_LOG}: #{plural(total, 'line')}, #{plural(messages.size, 'distinct message')}#{shown}. Resolve them before the upgrade.",
-             anchor: 'before-you-upgrade', items: top)
+  # 3. Settings the target no longer has.
+  conf = puppet_conf(conf_path)
+  if conf.nil?
+    add.call('removed_settings', 'skip', "Could not read #{conf_path}.", anchor: 'removed-settings')
   else
-    add.call('deprecation_warnings', 'pass', "#{SERVER_LOG} mentions no deprecation. It covers the time since the log was last rotated.", anchor: 'before-you-upgrade')
+    found = conf.select { |_, setting, _, _| data[:removed_settings].include?(setting) }
+                .map { |section, setting, _, line| "#{setting} in [#{section}], line #{line}" }
+    if found.any?
+      add.call('removed_settings', 'warn',
+               "#{conf_path} sets #{plural(found.size, 'setting')} that OpenVox #{target} removes, and then ignores without a message.",
+               anchor: 'removed-settings', items: found)
+    else
+      add.call('removed_settings', 'pass', "#{conf_path} sets nothing that OpenVox #{target} removes.", anchor: 'removed-settings')
+    end
   end
-else
-  add.call('deprecation_warnings', 'skip', "Could not read #{SERVER_LOG}.", anchor: 'before-you-upgrade')
+
+  # 4. A modified auth.conf keeps the rules it has.
+  # A file that differs is a line of flags and a path, and rpm exits non-zero
+  # for it. A command that failed exits non-zero with no such line.
+  verify, verify_code = DEB ? run('dpkg', '-V', server_pkg) : run('rpm', '-V', server_pkg)
+  differing = verify.to_s.lines.map(&:split).select do |fields|
+    fields.first.to_s.match?(/\A(missing|[.?SM5DLUGTP]{8,9})\z/) && fields.last.to_s.start_with?('/')
+  end
+  if verify.nil? || (!verify_code&.zero? && differing.empty?)
+    add.call('auth_conf', 'skip', "Could not verify #{AUTH_CONF} against the #{server_pkg} package.", anchor: 'server-and-openvoxdb-changes')
+  else
+    line = differing.find { |fields| fields.last == AUTH_CONF }
+    if line.nil? || (line.first != 'missing' && line.first[2] != '5')
+      add.call('auth_conf', 'pass', "#{AUTH_CONF} is the packaged file, so the upgrade replaces it with the OpenVox Server #{target} rules.",
+               anchor: 'server-and-openvoxdb-changes')
+    elsif line.first == 'missing'
+      add.call('auth_conf', 'warn', "#{AUTH_CONF} is missing.", anchor: 'server-and-openvoxdb-changes')
+    else
+      beside = DEB ? 'auth.conf.dpkg-dist' : 'auth.conf.rpmnew'
+      add.call('auth_conf', 'warn',
+               "#{AUTH_CONF} differs from the packaged file. The upgrade keeps it, with its OpenVox Server #{from} rules, and puts the new file beside it as #{beside}. Carry the rule changes over after the upgrade, or in the module that manages the file.",
+               anchor: 'server-and-openvoxdb-changes')
+    end
+  end
+
+  # 5. Report files, when the default for `reports` changes.
+  if data[:reports_default]
+    anchor = 'report-storage-is-now-opt-in'
+    set = (conf || []).select { |section, setting, _, _| setting == 'reports' && %w[main server master].include?(section) }
+    if conf.nil?
+      add.call('report_storage', 'skip', "Could not read #{conf_path}.", anchor: anchor)
+    elsif set.any?
+      add.call('report_storage', 'pass', "reports = #{set.last[2]} is set in #{conf_path} and keeps its value.", anchor: anchor)
+    else
+      cutoff = Time.now - (REPORT_DAYS * 86_400)
+      recent = Dir.glob(File.join(reportdir, '*')).select { |dir| File.directory?(dir) && File.mtime(dir) > cutoff }
+      if recent.any?
+        add.call('report_storage', 'warn',
+                 "reports is not set, and #{reportdir} has reports from #{plural(recent.size, 'node')} in the last #{REPORT_DAYS} days. The default changes to #{data[:reports_default]}, so OpenVox #{target} stops writing them. Set reports = store in #{conf_path} to keep them.",
+                 anchor: anchor)
+      else
+        add.call('report_storage', 'pass', "reports is not set, and nothing was written to #{reportdir} in the last #{REPORT_DAYS} days.", anchor: anchor)
+      end
+    end
+  end
+
+  # 6. Deprecation warnings the server has logged.
+  if File.readable?(SERVER_LOG)
+    total = 0
+    messages = Hash.new(0)
+    File.foreach(SERVER_LOG, encoding: 'UTF-8') do |raw|
+      line = raw.scrub
+      next unless line.match?(/deprecat/i)
+
+      total += 1
+      # Without the timestamp, the level and the thread, the same warning
+      # from two requests is one message.
+      message = line.sub(/\A\S+\s+(?:[A-Z]+\s+)?(?:\[[^\]]*\]\s+)*/, '').strip[0, 300]
+      messages[message] += 1 if messages.key?(message) || messages.size < 500
+    end
+    if total.positive?
+      top = messages.sort_by { |message, count| [-count, message] }.first(MAX_MESSAGES).map { |message, count| "#{count}x #{message}" }
+      shown = messages.size > MAX_MESSAGES ? ", the #{MAX_MESSAGES} most frequent below" : ''
+      add.call('deprecation_warnings', 'warn',
+               "Deprecation warnings in #{SERVER_LOG}: #{plural(total, 'line')}, #{plural(messages.size, 'distinct message')}#{shown}. Resolve them before the upgrade.",
+               anchor: 'before-you-upgrade', items: top)
+    else
+      add.call('deprecation_warnings', 'pass', "#{SERVER_LOG} mentions no deprecation. It covers the time since the log was last rotated.", anchor: 'before-you-upgrade')
+    end
+  else
+    add.call('deprecation_warnings', 'skip', "Could not read #{SERVER_LOG}.", anchor: 'before-you-upgrade')
+  end
+
+  # 7 and 8. Gems that did not come with the packages.
+  added_gems = lambda do |pattern, pkg|
+    files = pkg && package_files(pkg)
+    next nil unless files
+
+    Dir.glob(pattern).reject { |spec| files.include?(spec) }.map { |spec| File.basename(spec, '.gemspec') }.sort
+  end
+
+  agent_pkg = %w[openvox-agent puppet-agent].find { |pkg| installed[pkg] || installed_version(pkg) }
+  gems = added_gems.call(AGENT_GEMS, agent_pkg)
+  anchor = 'reinstall-gems-added-to-the-agents-ruby'
+  if gems.nil?
+    add.call('agent_gems', 'skip', "Could not list the files of the agent package, so cannot tell which gems were added to the agent's Ruby.", anchor: anchor)
+  elsif gems.any?
+    add.call('agent_gems', 'warn',
+             "#{plural(gems.size, 'gem')} added to the agent's Ruby. The Ruby in OpenVox #{target} looks in another directory, so each has to be reinstalled after the upgrade. A gem that the puppet_gem provider manages comes back with the first agent run.",
+             anchor: anchor, items: gems)
+  else
+    add.call('agent_gems', 'pass', "No gems added to the agent's Ruby.", anchor: anchor)
+  end
+
+  gems = added_gems.call(SERVER_GEMS, server_pkg)
+  anchor = 'review-ruby-code-for-ruby-40'
+  if gems.nil?
+    add.call('server_gems', 'skip', "Could not list the files of #{server_pkg}, so cannot tell which gems were added with puppetserver gem.", anchor: anchor)
+  elsif gems.any?
+    add.call('server_gems', 'warn',
+             "#{plural(gems.size, 'gem')} installed with puppetserver gem. These carry over the upgrade; check that each supports the Ruby level of OpenVox Server #{target}.",
+             anchor: anchor, items: gems)
+  else
+    add.call('server_gems', 'pass', 'No gems installed with puppetserver gem.', anchor: anchor)
+  end
 end
 
-# 7 and 8. Gems that did not come with the packages.
-added_gems = lambda do |pattern, pkg|
-  files = pkg && package_files(pkg)
-  next nil unless files
+if scope != 'host'
+  # What was found, by check, as the text of the finding and where it is.
+  found = Hash.new { |hash, check| hash[check] = Hash.new { |texts, text| texts[text] = [] } }
+  scanned = Hash.new(0)
+  note = ->(check, text, group) { found[check][text] << group[:label] }
+  relative = ->(path, group) { path.delete_prefix("#{group[:root]}/") }
 
-  Dir.glob(pattern).reject { |spec| files.include?(spec) }.map { |spec| File.basename(spec, '.gemspec') }.sort
-end
+  scan = lambda do |path, group, check, patterns|
+    lines = read_lines(path)
+    next unless lines
 
-agent_pkg = %w[openvox-agent puppet-agent].find { |pkg| installed[pkg] || installed_version(pkg) }
-gems = added_gems.call(AGENT_GEMS, agent_pkg)
-anchor = 'reinstall-gems-added-to-the-agents-ruby'
-if gems.nil?
-  add.call('agent_gems', 'skip', "Could not list the files of the agent package, so cannot tell which gems were added to the agent's Ruby.", anchor: anchor)
-elsif gems.any?
-  add.call('agent_gems', 'warn',
-           "#{plural(gems.size, 'gem')} added to the agent's Ruby. The Ruby in OpenVox #{target} looks in another directory, so each has to be reinstalled after the upgrade. A gem that the puppet_gem provider manages comes back with the first agent run.",
-           anchor: anchor, items: gems)
-else
-  add.call('agent_gems', 'pass', "No gems added to the agent's Ruby.", anchor: anchor)
-end
+    scanned[check] += 1
+    text = nil
+    patterns.each do |pattern|
+      next if pattern[:unless_file] && (text ||= lines.join).match?(pattern[:unless_file])
 
-gems = added_gems.call(SERVER_GEMS, server_pkg)
-anchor = 'review-ruby-code-for-ruby-40'
-if gems.nil?
-  add.call('server_gems', 'skip', "Could not list the files of #{server_pkg}, so cannot tell which gems were added with puppetserver gem.", anchor: anchor)
-elsif gems.any?
-  add.call('server_gems', 'warn',
-           "#{plural(gems.size, 'gem')} installed with puppetserver gem. These carry over the upgrade; check that each supports the Ruby level of OpenVox Server #{target}.",
-           anchor: anchor, items: gems)
-else
-  add.call('server_gems', 'pass', 'No gems installed with puppetserver gem.', anchor: anchor)
+      lines.each_with_index do |line, index|
+        match = line.match?(/\A\s*#/) ? nil : line.match(pattern[:match])
+        next unless match
+
+        what = pattern[:what]&.sub('%s', match[1].to_s)
+        note.call(check, ["#{relative.call(path, group)}:#{index + 1}", what].compact.join(': '), group)
+      end
+    end
+  end
+
+  groups = module_groups(code_paths)
+  deferred = [{ match: /\bDeferred\s*(?:\(|\.new\b)/ }]
+  modules = 0
+  groups.each do |group|
+    # The main manifest is a file, or a directory read all the way down.
+    unless group[:base]
+      main = File.directory?(group[:manifest]) ? Dir.glob(File.join(group[:manifest], '**', '*.pp')).sort : [group[:manifest]]
+      main.each { |path| scan.call(path, group, :deferred, deferred) }
+    end
+
+    group[:moduledirs].each do |moduledir|
+      Dir.glob(File.join(moduledir, '*')).select { |dir| File.directory?(dir) }.sort.each do |dir|
+        modules += 1
+        metadata = begin
+          JSON.parse(File.read(File.join(dir, 'metadata.json'), encoding: 'UTF-8').scrub)
+        rescue SystemCallError, JSON::ParserError
+          nil
+        end
+        if metadata.is_a?(Hash)
+          requirements = Array(metadata['requirements']).select { |entry| entry.is_a?(Hash) }
+          entry = %w[openvox puppet].filter_map { |name| requirements.find { |candidate| candidate['name'] == name } }.first
+          if entry && !admits_major?(entry['version_requirement'], target)
+            note.call(:metadata, "#{metadata['name'] || File.basename(dir)} #{metadata['version']}: #{entry['name']} #{entry['version_requirement']}".squeeze(' '), group)
+          end
+        end
+
+        Dir.glob(File.join(dir, '{manifests,functions}', '**', '*.pp')).sort.each { |path| scan.call(path, group, :deferred, deferred) }
+        Dir.glob(File.join(dir, 'lib', '**', '*.rb')).sort.each do |path|
+          scan.call(path, group, :ruby_code, data[:ruby_code])
+          scan.call(path, group, :fact_code, data[:fact_code])
+        end
+      end
+    end
+  end
+
+  # Findings as items, the same finding in several environments once, with
+  # line 43 of a file before its line 111.
+  natural = ->(text) { text.split(/(\d+)/).map { |part| part.match?(/\A\d+\z/) ? [0, part.to_i, ''] : [1, 0, part] } }
+  listed = lambda do |check|
+    items = found[check].sort_by { |text, _| natural.call(text) }.map { |text, labels| "#{text} #{places(labels)}" }
+    more = items.size > MAX_ITEMS ? " The first #{MAX_ITEMS} are below." : ''
+    [items.first(MAX_ITEMS), items.size, more]
+  end
+  where = "#{plural(groups.count { |group| !group[:base] }, 'environment')} under #{environmentpath}"
+
+  if modules.zero?
+    %w[module_metadata deferred_functions ruby_code fact_code].each do |name|
+      add.call(name, 'skip', "Found no modules in #{where} or in #{basemodulepath}.", anchor: 'test-then-upgrade')
+    end
+  else
+    items, total, more = listed.call(:metadata)
+    if total.positive?
+      add.call('module_metadata', 'warn',
+               "The metadata.json of #{plural(total, 'module')} in #{where} does not admit OpenVox #{target}. Nothing enforces that when a catalog is compiled; it says the release was not tested on #{target}. Look for a newer release of each.#{more}",
+               anchor: 'test-then-upgrade', items: items)
+    else
+      add.call('module_metadata', 'pass', "No module's metadata.json in #{where} excludes OpenVox #{target}.", anchor: 'test-then-upgrade')
+    end
+
+    anchor = 'deferred-functions-are-preprocessed-again-by-default'
+    items, total, more = listed.call(:deferred)
+    if total.positive?
+      add.call('deferred_functions', 'warn',
+               "Deferred is used in #{plural(total, 'place')}. OpenVox #{target} agents resolve deferred functions before the run starts, so one that needs something the same run installs fails. Check each, or set preprocess_deferred = false on the agents.#{more}",
+               anchor: anchor, items: items)
+    else
+      add.call('deferred_functions', 'pass', "No Deferred in #{plural(scanned[:deferred], 'manifest')}.", anchor: anchor)
+    end
+
+    # Nothing found is not a pass: a pattern finds what it was written for.
+    { ruby_code: ['review-ruby-code-for-ruby-40', 'the Ruby in'], fact_code: ['review-custom-facts-for-openfact-6', 'the OpenFact in'] }.each do |check, (link, what)|
+      items, total, more = listed.call(check)
+      if total.positive?
+        add.call(check.to_s, 'warn',
+                 "#{plural(total, 'line')} in the modules' Ruby code that #{what} OpenVox #{target} treats differently. The scan knows a few patterns only; run the modules' unit tests as well.#{more}",
+                 anchor: link, items: items)
+      else
+        add.call(check.to_s, 'info',
+                 "None of the known patterns in #{plural(scanned[check], 'Ruby file')}. That is not a test: the scan knows a few patterns for what #{what} OpenVox #{target} treats differently. Run the modules' unit tests.",
+                 anchor: link)
+      end
+    end
+  end
 end
 
 statuses = checks.map { |check| check['status'] }

@@ -21,8 +21,15 @@ Notable changes to ovadm are recorded here. The format follows
   log, and gems added to the agent's Ruby or with `puppetserver gem`.
   Each result is pass, warn, fail or skip and links to the section of the
   upgrade guide that explains it. The checks are data keyed by the target
-  major, and 9 is the first set. The module's code and the agents are not
-  checked yet (#130).
+  major, and 9 is the first set (#130).
+- `ovadm::upgrade_check` also scans the code in the server's environments:
+  modules whose `metadata.json` does not admit the next major, each use of
+  `Deferred`, and lines of Ruby in the modules that match a known Ruby 4.0
+  or OpenFact 6 problem, with file and line. A finding that is in several
+  environments is listed once. A Ruby scan that finds nothing is reported
+  as information, not as passed: the patterns are a search, not a test.
+  The compilers' copy of the code is not scanned, and `skip_code_scan`
+  leaves the scan out. The agents are not checked yet (#130).
 
 ## [0.16.1] - 2026-12-08
 

@@ -118,7 +118,9 @@ RSpec.describe 'ovadm::upgrade_check task' do
     write("#{agent_gems}/puppet-8.26.1.gemspec", "# packaged\n")
   end
 
-  define_method(:task) { |params = {}| run_bolt_task('ovadm::upgrade_check', params) }
+  # The host's own checks, unless the example asks for another scope.
+  define_method(:task) { |params = {}| run_bolt_task('ovadm::upgrade_check', { 'scope' => 'host' }.merge(params)) }
+  define_method(:code_task) { |params = {}| task({ 'scope' => 'code' }.merge(params)) }
   define_method(:check) { |result, name| result.result['checks'].find { |c| c['check'] == name } }
 
   # debian:12 is in the matrix and has no OpenVox Server 9 packages.
@@ -338,6 +340,236 @@ RSpec.describe 'ovadm::upgrade_check task' do
         clean_server
         package('openvox-server', '8.13.0-1', verify: deb? ? "??5??????   c /etc/default/puppetserver\n" : ".M.......  c #{auth_conf}\n")
         expect(check(task, 'auth_conf')['status']).to eq('pass')
+      end
+    end
+
+    context 'the code in the environments' do
+      environments = '/etc/puppetlabs/code/environments'
+      production   = "#{environments}/production"
+
+      define_method(:metadata) do |name, version, requirements|
+        JSON.generate('name' => name, 'version' => version,
+                      'requirements' => requirements.map { |entry, range| { 'name' => entry, 'version_requirement' => range } }) + "\n"
+      end
+
+      context 'with something to review in every check' do
+        before(:context) do
+          clean_server
+          write("#{production}/environment.conf", "modulepath = site-modules:modules:$basemodulepath\n")
+          write("#{production}/manifests/site.pp", <<~PP)
+            node default {
+              # Deferred('commented', [])
+              $secret = Deferred('vault_lookup::lookup', ['secret/db'])
+            }
+          PP
+          write("#{production}/modules/stdlib/metadata.json", metadata('puppetlabs-stdlib', '9.4.1', 'puppet' => '>= 7.0.0 < 9.0.0'))
+          write("#{production}/modules/nginx/metadata.json",
+                metadata('puppet-nginx', '7.0.0', 'puppet' => '>= 8.0.0 < 9.0.0', 'openvox' => '>= 8.19.0 < 10.0.0'))
+          write("#{production}/modules/legacy/lib/facter/legacy.rb", <<~RB)
+            Facter.add(:legacy_release, ldapname: 'release') do
+              setcode { open("|/usr/bin/lsb_release -rs").read.chomp }
+            end
+            # require 'base64'
+            require 'multi_json'
+            Facter::Util::Resolution.exec('uname -r')
+            Facter::Core::Execution.execute('uname -r', time_limit: 5)
+            Facter::Core::Execution.execute('uname -r', timeout: 5)
+          RB
+          write("#{production}/site-modules/profile/manifests/secrets.pp", "class profile::secrets {\n  $token = Deferred('profile::token')\n#{"\n" * 8}  $other = Deferred('profile::other')\n}\n")
+          write("#{production}/site-modules/profile/lib/puppet/reports/webhook.rb", <<~RB)
+            require 'net/http'
+            request = Net::HTTP::Post.new('/reports')
+            request.body = '{}'
+          RB
+          write("#{production}/site-modules/profile/lib/puppet/reports/typed.rb", <<~RB)
+            request = Net::HTTP::Post.new('/reports')
+            request['Content-Type'] = 'application/json'
+          RB
+          run_shell("cp -a #{production} #{environments}/staging")
+          write('/etc/puppetlabs/code/modules/base/metadata.json', metadata('example-base', '1.0.0', 'openvox' => '8.x'))
+        end
+
+        let(:result) { code_task }
+
+        it 'makes the four code checks and none of the host checks' do
+          expect(result.exit_code).to eq(0)
+          expect(result.result['checks'].map { |c| [c['check'], c['status']] }).to eq(
+            [%w[module_metadata warn], %w[deferred_functions warn], %w[ruby_code warn], %w[fact_code warn]]
+          )
+          expect(result.result['status']).to eq('warn')
+        end
+
+        it 'lists the modules whose metadata excludes the major, once for all the environments they are in' do
+          expect(check(result, 'module_metadata')).to include(
+            'detail' => a_string_matching(%r{The metadata\.json of 2 modules in 2 environments under #{environments} does not admit OpenVox 9}),
+            'items' => [
+              'example-base 1.0.0: openvox 8.x (/etc/puppetlabs/code/modules)',
+              'puppetlabs-stdlib 9.4.1: puppet >= 7.0.0 < 9.0.0 (production, staging)',
+            ],
+            'guide' => "#{guide}#test-then-upgrade"
+          )
+        end
+
+        it 'goes by the openvox requirement where a module has both' do
+          expect(check(result, 'module_metadata')['items'].join).not_to include('puppet-nginx')
+        end
+
+        it 'finds Deferred in the manifests of the environment and of its modules, in line order, and not in a comment' do
+          expect(check(result, 'deferred_functions')).to include(
+            'items' => [
+              'manifests/site.pp:3 (production, staging)',
+              'site-modules/profile/manifests/secrets.pp:2 (production, staging)',
+              'site-modules/profile/manifests/secrets.pp:11 (production, staging)',
+            ],
+            'guide' => "#{guide}#deferred-functions-are-preprocessed-again-by-default"
+          )
+        end
+
+        it 'finds the Ruby 4.0 patterns, with file and line' do
+          expect(check(result, 'ruby_code')).to include(
+            'detail' => a_string_matching(/\A3 lines in the modules' Ruby code/),
+            'items' => [
+              'modules/legacy/lib/facter/legacy.rb:2: open with a pipe no longer runs a command (production, staging)',
+              'modules/legacy/lib/facter/legacy.rb:5: requires multi_json, which no longer comes with the agent (production, staging)',
+              'site-modules/profile/lib/puppet/reports/webhook.rb:2: Net::HTTP no longer sets a Content-Type for a request with a body, ' \
+              'and this file sets none (production, staging)',
+            ],
+            'guide' => "#{guide}#review-ruby-code-for-ruby-40"
+          )
+        end
+
+        it 'finds the OpenFact 6 patterns' do
+          expect(check(result, 'fact_code')).to include(
+            'items' => [
+              'modules/legacy/lib/facter/legacy.rb:1: the ldapname option is removed, and the fact resolves to nothing (production, staging)',
+              'modules/legacy/lib/facter/legacy.rb:6: this call is deprecated, use Facter::Core::Execution.execute or .which (production, staging)',
+              'modules/legacy/lib/facter/legacy.rb:7: time_limit and limit are deprecated, use timeout (production, staging)',
+            ],
+            'guide' => "#{guide}#review-custom-facts-for-openfact-6"
+          )
+        end
+
+        it 'makes the host checks and the code checks by default' do
+          checks = run_bolt_task('ovadm::upgrade_check').result['checks'].map { |c| c['check'] }
+          expect(checks.first).to eq('server_packages')
+          expect(checks.last(4)).to eq(%w[module_metadata deferred_functions ruby_code fact_code])
+          expect(checks.length).to eq(12)
+        end
+      end
+
+      context 'with nothing the scan knows of' do
+        before(:context) do
+          clean_server
+          write("#{production}/modules/nginx/metadata.json", metadata('puppet-nginx', '7.0.0', 'openvox' => '>= 8.19.0 < 10.0.0'))
+          write("#{production}/modules/nginx/manifests/init.pp", "class nginx {}\n")
+          write("#{production}/modules/nginx/lib/facter/nginx_version.rb", "Facter.add(:nginx_version) { setcode { Facter::Core::Execution.execute('nginx -v') } }\n")
+        end
+
+        let(:result) { code_task }
+
+        it 'passes the metadata and Deferred checks' do
+          expect(check(result, 'module_metadata')['status']).to eq('pass')
+          expect(check(result, 'deferred_functions')).to include('status' => 'pass', 'detail' => 'No Deferred in 1 manifest.')
+        end
+
+        it 'does not call a clean scan of the Ruby code a pass' do
+          expect(check(result, 'ruby_code')).to include('status' => 'info', 'detail' => a_string_matching(/None of the known patterns in 1 Ruby file\. That is not a test/))
+          expect(check(result, 'fact_code')['status']).to eq('info')
+        end
+
+        it 'leaves the information out of the overall status' do
+          expect(result.result['status']).to eq('pass')
+        end
+      end
+
+      it 'lists the first 100 findings of a check and says how many there are' do
+        clean_server
+        write("#{production}/modules/vault/manifests/init.pp", "  $secret = Deferred('vault::lookup')\n" * 101)
+        deferred = check(code_task, 'deferred_functions')
+        expect(deferred['detail']).to match(/Deferred is used in 101 places\..*The first 100 are below\./)
+        expect(deferred['items'].length).to eq(100)
+        expect(deferred['items'].last).to eq('modules/vault/manifests/init.pp:100 (production)')
+      end
+
+      it 'reads a requirement as a range, and flags only those that leave the whole major out' do
+        clean_server
+        { 'minor' => '9.1.x', 'between' => '>= 9.2.0 < 9.5.0', 'tilde' => '~> 9.1', 'either' => '7.x || 9.x',
+          'old' => '8.x', 'capped' => '>= 8.19.0 < 9.0.0', 'later' => '>= 10.0.0' }.each do |name, range|
+          write("#{production}/modules/#{name}/metadata.json", metadata("example-#{name}", '1.0.0', 'openvox' => range))
+        end
+        expect(check(code_task, 'module_metadata')['items']).to eq(
+          [
+            'example-capped 1.0.0: openvox >= 8.19.0 < 9.0.0 (production)',
+            'example-later 1.0.0: openvox >= 10.0.0 (production)',
+            'example-old 1.0.0: openvox 8.x (production)',
+          ]
+        )
+      end
+
+      it 'fills in $codedir and $environment in the modulepath of environment.conf' do
+        clean_server
+        write("#{production}/environment.conf", "modulepath = modules:$codedir/shared-modules:/srv/by-env/${environment}:$basemodulepath\n")
+        write('/etc/puppetlabs/code/shared-modules/shared/metadata.json', metadata('example-shared', '1.0.0', 'openvox' => '< 9.0.0'))
+        write('/srv/by-env/production/own/metadata.json', metadata('example-own', '1.0.0', 'openvox' => '< 9.0.0'))
+        expect(check(code_task, 'module_metadata')['items']).to eq(
+          ['example-own 1.0.0: openvox < 9.0.0 (production)', 'example-shared 1.0.0: openvox < 9.0.0 (production)']
+        )
+        run_shell('rm -rf /srv/by-env')
+      end
+
+      context 'the main manifest' do
+        before(:each) do
+          clean_server
+          write("#{production}/modules/nginx/manifests/init.pp", "class nginx {}\n")
+          write("#{production}/manifests/site.pp", "$unused = Deferred('in::the::default::directory')\n")
+        end
+
+        it 'is the file environment.conf names' do
+          write("#{production}/environment.conf", "manifest = site.pp\n")
+          write("#{production}/site.pp", "node default {\n  $secret = Deferred('vault::lookup')\n}\n")
+          expect(check(code_task, 'deferred_functions')['items']).to eq(['site.pp:2 (production)'])
+        end
+
+        it 'is the directory environment.conf names, read all the way down' do
+          write("#{production}/environment.conf", "manifest = nodes\n")
+          write("#{production}/nodes/web/web.pp", "$secret = Deferred('vault::lookup')\n")
+          expect(check(code_task, 'deferred_functions')['items']).to eq(['nodes/web/web.pp:1 (production)'])
+        end
+
+        it 'is default_manifest for every environment when per-environment manifests are disabled' do
+          write("#{production}/environment.conf", "manifest = site.pp\n")
+          write("#{production}/site.pp", "$ignored = Deferred('not::read')\n")
+          write('/srv/manifests/site.pp', "$secret = Deferred('vault::lookup')\n")
+          write('/usr/local/sbin/puppet', "#!/bin/bash\nprintf 'default_manifest = /srv/manifests\\ndisable_per_environment_manifest = true\\n'\n")
+          run_shell('chmod 0755 /usr/local/sbin/puppet')
+          expect(check(code_task, 'deferred_functions')['items']).to eq(['/srv/manifests/site.pp:1 (production)'])
+          run_shell('rm -rf /usr/local/sbin/puppet /srv/manifests')
+        end
+      end
+
+      it 'skips the four checks where there are no modules' do
+        clean_server
+        result = code_task
+        expect(result.result['checks'].map { |c| c['status'] }).to eq(%w[skip skip skip skip])
+        expect(result.result['status']).to eq('warn')
+      end
+
+      it 'looks where puppet says the environments and the base modules are' do
+        clean_server
+        write('/srv/environments/production/modules/stdlib/metadata.json', metadata('puppetlabs-stdlib', '9.4.1', 'puppet' => '>= 7.0.0 < 9.0.0'))
+        write('/srv/modules/base/metadata.json', metadata('example-base', '1.0.0', 'openvox' => '< 9.0.0'))
+        write('/usr/local/sbin/puppet', "#!/bin/bash\nprintf 'environmentpath = /srv/environments\\nbasemodulepath = /srv/modules\\n'\n")
+        run_shell('chmod 0755 /usr/local/sbin/puppet')
+        expect(check(code_task, 'module_metadata')['items']).to eq(
+          ['example-base 1.0.0: openvox < 9.0.0 (/srv/modules)', 'puppetlabs-stdlib 9.4.1: puppet >= 7.0.0 < 9.0.0 (production)']
+        )
+        run_shell('rm -rf /usr/local/sbin/puppet /srv/environments /srv/modules')
+      end
+
+      it 'has no code checks for a server that is not on the major before' do
+        clean_server(version: '9.1.0-1')
+        result = code_task('ovox_major' => 9)
+        expect(result.result).to include('status' => 'pass', 'checks' => [])
       end
     end
 
