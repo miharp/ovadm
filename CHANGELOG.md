@@ -5,6 +5,25 @@ Notable changes to ovadm are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html) — while ovadm is in
 0.x, a minor version may carry breaking changes.
 
+## [Unreleased]
+
+### Added
+
+- `ovadm::upgrade_check`, a plan that reports what a major upgrade will
+  need and changes nothing. `ovadm::upgrade` and its precheck confirm that
+  the host can run the new version; this looks at the site's own settings
+  and files, which is where the work of an 8 to 9 upgrade is. On the
+  server, and on the compilers named, it checks whether OpenVox Server
+  packages exist for the platform, whether the node is on the latest
+  release of its major, settings in `puppet.conf` that the next major
+  removes, an `auth.conf` that differs from the packaged file, report
+  files that will stop being written, deprecation warnings in the server
+  log, and gems added to the agent's Ruby or with `puppetserver gem`.
+  Each result is pass, warn, fail or skip and links to the section of the
+  upgrade guide that explains it. The checks are data keyed by the target
+  major, and 9 is the first set. The module's code and the agents are not
+  checked yet (#130).
+
 ## [0.16.1] - 2026-12-08
 
 ### Fixed

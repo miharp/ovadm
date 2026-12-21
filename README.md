@@ -27,6 +27,7 @@ ovadm is an [OpenBolt](https://github.com/OpenVoxProject/openbolt) module for de
 | ---- | ----------- |
 | `ovadm::install` | Install OpenVox Server (Standard or Large topology) |
 | `ovadm::upgrade` | Upgrade an existing deployment in-place |
+| `ovadm::upgrade_check` | Report what a major upgrade will need, without changing anything: settings, files and gems on the server that the upgrade guide tells you to review |
 | `ovadm::status` | Report health and topology: prechecks, service state, installed version, compilers, where OpenVoxDB and PostgreSQL are, when the CA and the server certificate expire, and whether each host's CRL is the CA's |
 | `ovadm::add_compiler` | Add a compiler node to an existing deployment |
 | `ovadm::add_agent` | Install and enroll agent nodes from the workstation |
@@ -66,6 +67,7 @@ Copy `inventory.yaml.example` to `inventory.yaml` and fill in your target detail
 
 - [Installing](https://github.com/miharp/ovadm/blob/main/documentation/install.md) - Standard, Large, DNS alt names, certificate auto-renewal, internal mirrors
 - [Upgrading](https://github.com/miharp/ovadm/blob/main/documentation/upgrade.md) - Minor/patch and major version upgrades
+- [Checking before a major upgrade](https://github.com/miharp/ovadm/blob/main/documentation/upgrade_check.md) - What `ovadm::upgrade_check` looks at, how to read its report, and what it does not check
 - [Managing compilers](https://github.com/miharp/ovadm/blob/main/documentation/add_compiler.md) - Adding and removing compiler nodes
 - [Adding agents](https://github.com/miharp/ovadm/blob/main/documentation/add_agent.md) - Enrolling stock hosts as agents, pointed at the server, a compiler or a load balancer
 - [Backup and restore](https://github.com/miharp/ovadm/blob/main/documentation/backup_restore.md) - What a primary server holds, in three tiers, `ovadm::backup` and `ovadm::restore`, and the same by hand

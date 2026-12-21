@@ -1,0 +1,414 @@
+#!/bin/bash
+# Report what a major upgrade of OpenVox Server will need on this host: the
+# settings, files and gems the upgrade guide tells an administrator to look
+# at before moving to the next major version. Read-only. Nothing is installed,
+# written or restarted; the package manager is asked what it knows, the files
+# are read where they are.
+#
+# The checks are data, keyed by the major version the server moves to (see
+# UPGRADES below), so a later major adds an entry there.
+set -euo pipefail
+
+export PATH="/opt/puppetlabs/bin:$PATH"
+
+RUBY='/opt/puppetlabs/puppet/bin/ruby'
+
+# The checks are written in the agent's Ruby. A host without it has no
+# OpenVox on it, and so nothing to check.
+if [ ! -x "$RUBY" ]; then
+  printf '{"status":"not_installed","package":null,"installed_version":null,"ovox_major":null,"platform":null,"checks":[]}\n'
+  exit 0
+fi
+
+settings=''
+if command -v puppet >/dev/null 2>&1; then
+  settings=$(puppet config print config reportdir --section server 2>/dev/null || true)
+fi
+
+PUPPET_SETTINGS="$settings" OVOX_MAJOR="${PT_ovox_major:-}" "$RUBY" <<'RUBY'
+require 'json'
+require 'open3'
+require 'set'
+
+# What an upgrade to each major looks for. `from` is the major the checks
+# are written for, `guide` the page each result links to. The platforms are
+# named as /etc/os-release gives them: a family and its release.
+UPGRADES = {
+  9 => {
+    from: 8,
+    guide: 'https://docs.openvoxproject.org/openvox/9.x/upgrade_major.html',
+    server_platforms: ['el 8', 'el 9', 'el 10', 'amazon 2023', 'fedora 43', 'fedora 44', 'sles 15', 'sles 16',
+                       'debian 13', 'ubuntu 22.04', 'ubuntu 24.04', 'ubuntu 26.04'],
+    no_server_platforms: ['el 7', 'amazon 2', 'fedora 42', 'debian 11', 'debian 12', 'ubuntu 25.04'],
+    removed_settings: %w[configprint pluginsync data_binding_terminus environment_data_provider],
+    reports_default: 'none',
+  },
+}.freeze
+
+PACKAGES     = %w[openvox-agent openvox-server openvoxdb openvoxdb-termini].freeze
+AUTH_CONF    = '/etc/puppetlabs/puppetserver/conf.d/auth.conf'
+SERVER_LOG   = '/var/log/puppetlabs/puppetserver/puppetserver.log'
+AGENT_GEMS   = '/opt/puppetlabs/puppet/lib/ruby/gems/*/specifications/*.gemspec'
+SERVER_GEMS  = '/opt/puppetlabs/server/data/puppetserver/jruby-gems/specifications/*.gemspec'
+REPORT_DAYS  = 7
+MAX_MESSAGES = 20
+
+def run(*cmd)
+  out, _err, status = Open3.capture3(*cmd)
+  [out.scrub, status.exitstatus]
+rescue SystemCallError
+  [nil, nil]
+end
+
+def command?(name)
+  ENV.fetch('PATH', '').split(':').any? { |dir| File.executable?(File.join(dir, name)) }
+end
+
+def read_lines(path)
+  File.readlines(path, encoding: 'UTF-8').map(&:scrub)
+rescue SystemCallError
+  nil
+end
+
+DEB = command?('dpkg-query')
+
+# The installed version of a package, without the epoch, or nil.
+def installed_version(pkg)
+  out, code =
+    if DEB
+      run('dpkg-query', '-W', '-f=${Status}\t${Version}', pkg)
+    else
+      run('rpm', '-q', '--qf', 'install ok installed\t%{VERSION}-%{RELEASE}', pkg)
+    end
+  return nil unless code&.zero?
+
+  status, version = out.strip.split("\t", 2)
+  status == 'install ok installed' && version ? version : nil
+end
+
+def package_files(pkg)
+  out, code = DEB ? run('dpkg-query', '-L', pkg) : run('rpm', '-ql', pkg)
+  code&.zero? ? out.lines.map(&:strip).to_set : nil
+end
+
+# The major a version belongs to, whatever epoch and revision it carries.
+def major(version)
+  version.sub(/\A\d+:/, '').to_i
+end
+
+# Whether the repository's version is newer than the installed one, by the
+# package manager's own rules, so 8.18.0-2 is newer than 8.18.0-1. dnf only
+# lists a package that has an update.
+def newer?(candidate, version)
+  return true unless DEB
+
+  _, code = run('dpkg', '--compare-versions', candidate, 'gt', version)
+  code&.zero?
+end
+
+# What the configured repositories offer for each package, by name. On apt
+# a package the query failed for, or that has no candidate, is false. A
+# package with nothing newer has no entry on dnf and its own version on apt.
+def candidates(pkgs)
+  if DEB
+    return nil unless command?('apt-cache')
+
+    pkgs.each_with_object({}) do |pkg, memo|
+      out, code = run('apt-cache', 'policy', pkg)
+      candidate = code&.zero? ? out[/^\s*Candidate:\s*(\S+)/, 1] : nil
+      memo[pkg] = candidate && candidate != '(none)' ? candidate : false
+    end
+  else
+    return nil unless command?('dnf')
+
+    out, code = run('timeout', '120', 'dnf', '-q', 'check-update', *pkgs)
+    return nil unless [0, 100].include?(code)
+
+    out.lines.each_with_object({}) do |line, memo|
+      name, version = line.split
+      pkg = pkgs.find { |p| name.to_s.start_with?("#{p}.") }
+      memo[pkg] = version if pkg && version
+    end
+  end
+end
+
+# The family and release that name this platform in the lists above, and
+# the name to print.
+def platform
+  os = (read_lines('/etc/os-release') || []).each_with_object({}) do |line, memo|
+    key, value = line.strip.split('=', 2)
+    memo[key] = value.delete(%q("')) if value
+  end
+  id      = os['ID'].to_s
+  version = os['VERSION_ID'].to_s
+  major   = version.split('.').first.to_s
+  like    = os['ID_LIKE'].to_s.split
+  key =
+    case id
+    when 'ubuntu' then "ubuntu #{version}"
+    when 'debian' then "debian #{major}"
+    when 'fedora' then "fedora #{major}"
+    when 'amzn'   then "amazon #{major}"
+    when 'sles', 'sled', 'sles_sap' then "sles #{major}"
+    else
+      %w[rhel centos rocky almalinux ol].include?(id) || like.include?('rhel') ? "el #{major}" : "#{id} #{version}".strip
+    end
+  [key, os['PRETTY_NAME'] || "#{id} #{version}".strip]
+end
+
+# puppet.conf as [[section, setting, value, line number], ...].
+def puppet_conf(path)
+  lines = read_lines(path)
+  return nil unless lines
+
+  section = 'main'
+  lines.each_with_index.each_with_object([]) do |(line, index), memo|
+    if (name = line[/\A\s*\[\s*(\w+)\s*\]/, 1])
+      section = name
+    elsif (match = line.match(/\A\s*(\w+)\s*=\s*(.*?)\s*\z/))
+      memo << [section, match[1], match[2], index + 1]
+    end
+  end
+end
+
+def plural(count, noun)
+  "#{count} #{noun}#{'s' unless count == 1}"
+end
+
+settings = ENV.fetch('PUPPET_SETTINGS', '').lines.each_with_object({}) do |line, memo|
+  key, value = line.split('=', 2)
+  memo[key.strip] = value.strip unless value.nil? || value.strip.empty?
+end
+conf_path = settings['config'] || '/etc/puppetlabs/puppet/puppet.conf'
+reportdir = settings['reportdir'] || '/opt/puppetlabs/server/data/puppetserver/reports'
+
+result = { 'status' => 'not_installed', 'package' => nil, 'installed_version' => nil, 'ovox_major' => nil, 'platform' => nil, 'checks' => [] }
+finish = lambda do |extra = {}|
+  puts JSON.generate(result.merge(extra))
+  exit(extra.key?('_error') ? 1 : 0)
+end
+
+# puppetserver is looked for too, as ovadm::get_version does.
+server_pkg = %w[openvox-server puppetserver].find { |pkg| installed_version(pkg) }
+finish.call unless server_pkg
+
+server_version = installed_version(server_pkg)
+server_major   = major(server_version)
+platform_key, platform_name = platform
+result.merge!('package' => server_pkg, 'installed_version' => server_version, 'platform' => platform_name)
+
+target = ENV.fetch('OVOX_MAJOR', '').strip
+target = target.empty? ? server_major + 1 : target.to_i
+result['ovox_major'] = target
+
+data = UPGRADES[target]
+unless data
+  finish.call('status' => 'failed', '_error' => {
+    'kind' => 'ovadm/upgrade-check',
+    'msg' => "ovadm has no checks for an upgrade to OpenVox #{target}. It has them for: #{UPGRADES.keys.join(', ')}.",
+  })
+end
+
+from  = data[:from]
+guide = data[:guide]
+checks = []
+add = lambda do |name, status, detail, anchor: nil, items: []|
+  checks << { 'check' => name, 'status' => status, 'detail' => detail, 'items' => items,
+              'guide' => anchor ? "#{guide}##{anchor}" : guide }
+end
+
+# The rest is written for a server on the major before the target.
+if server_major >= target
+  add.call('installed_version', 'pass', "#{server_pkg} #{server_version} is already on #{target} or newer. Nothing to check.")
+  finish.call('status' => 'pass', 'checks' => checks)
+elsif server_major != from
+  add.call('installed_version', 'fail',
+           "#{server_pkg} #{server_version} is installed, and these checks are for a server on #{from}. Upgrade to the latest #{from}.x first.",
+           anchor: 'before-you-upgrade')
+  finish.call('status' => 'fail', 'checks' => checks)
+end
+
+# 1. Packages for this platform.
+if data[:no_server_platforms].include?(platform_key)
+  add.call('server_packages', 'fail',
+           "No OpenVox Server #{target} packages are built for #{platform_name}. Move the server to a supported platform before the upgrade.",
+           anchor: 'before-you-upgrade')
+elsif data[:server_platforms].include?(platform_key)
+  add.call('server_packages', 'pass', "OpenVox Server #{target} packages are built for #{platform_name}.", anchor: 'before-you-upgrade')
+else
+  add.call('server_packages', 'warn',
+           "ovadm does not know whether OpenVox Server #{target} packages are built for #{platform_name}. Check the supported platforms page.",
+           anchor: 'before-you-upgrade')
+end
+
+# 2. On the latest release of the current major.
+installed = PACKAGES.each_with_object({}) do |pkg, memo|
+  version = pkg == server_pkg ? server_version : installed_version(pkg)
+  memo[pkg] = version if version
+end
+installed[server_pkg] ||= server_version
+offered = candidates(installed.keys)
+if offered.nil?
+  add.call('latest_release', 'skip', "Could not ask the package manager what the repositories offer, so cannot tell whether this is the latest #{from}.x release.",
+           anchor: 'before-you-upgrade')
+else
+  behind = []
+  other_major = []
+  unknown = []
+  installed.each do |pkg, version|
+    candidate = offered[pkg]
+    unknown << pkg if candidate == false
+    next unless candidate && newer?(candidate, version)
+
+    if major(candidate) == major(version)
+      behind << "#{pkg} #{version} is installed, #{candidate} is available"
+    else
+      other_major << "#{pkg} #{version} is installed, the repository offers #{candidate}"
+    end
+  end
+  source = DEB ? ' (apt data as of the last apt-get update)' : ''
+  if behind.any?
+    add.call('latest_release', 'warn',
+             "Not on the latest #{from}.x release#{source}. Upgrade to it first: what #{target} removes may only log a deprecation warning there.",
+             anchor: 'before-you-upgrade', items: behind)
+  elsif other_major.any?
+    add.call('latest_release', 'skip', "The configured repository is for another major version, so cannot tell whether this is the latest #{from}.x release.",
+             anchor: 'before-you-upgrade', items: other_major)
+  elsif unknown.any?
+    add.call('latest_release', 'skip',
+             "The package manager did not say what the repositories offer for #{unknown.join(', ')}, so cannot tell whether this is the latest #{from}.x release.",
+             anchor: 'before-you-upgrade')
+  else
+    add.call('latest_release', 'pass', "The repositories offer nothing newer than #{server_pkg} #{server_version}#{source}.", anchor: 'before-you-upgrade')
+  end
+end
+
+# 3. Settings the target no longer has.
+conf = puppet_conf(conf_path)
+if conf.nil?
+  add.call('removed_settings', 'skip', "Could not read #{conf_path}.", anchor: 'removed-settings')
+else
+  found = conf.select { |_, setting, _, _| data[:removed_settings].include?(setting) }
+              .map { |section, setting, _, line| "#{setting} in [#{section}], line #{line}" }
+  if found.any?
+    add.call('removed_settings', 'warn',
+             "#{conf_path} sets #{plural(found.size, 'setting')} that OpenVox #{target} removes, and then ignores without a message.",
+             anchor: 'removed-settings', items: found)
+  else
+    add.call('removed_settings', 'pass', "#{conf_path} sets nothing that OpenVox #{target} removes.", anchor: 'removed-settings')
+  end
+end
+
+# 4. A modified auth.conf keeps the rules it has.
+# A file that differs is a line of flags and a path, and rpm exits non-zero
+# for it. A command that failed exits non-zero with no such line.
+verify, verify_code = DEB ? run('dpkg', '-V', server_pkg) : run('rpm', '-V', server_pkg)
+differing = verify.to_s.lines.map(&:split).select do |fields|
+  fields.first.to_s.match?(/\A(missing|[.?SM5DLUGTP]{8,9})\z/) && fields.last.to_s.start_with?('/')
+end
+if verify.nil? || (!verify_code&.zero? && differing.empty?)
+  add.call('auth_conf', 'skip', "Could not verify #{AUTH_CONF} against the #{server_pkg} package.", anchor: 'server-and-openvoxdb-changes')
+else
+  line = differing.find { |fields| fields.last == AUTH_CONF }
+  if line.nil? || (line.first != 'missing' && line.first[2] != '5')
+    add.call('auth_conf', 'pass', "#{AUTH_CONF} is the packaged file, so the upgrade replaces it with the OpenVox Server #{target} rules.",
+             anchor: 'server-and-openvoxdb-changes')
+  elsif line.first == 'missing'
+    add.call('auth_conf', 'warn', "#{AUTH_CONF} is missing.", anchor: 'server-and-openvoxdb-changes')
+  else
+    beside = DEB ? 'auth.conf.dpkg-dist' : 'auth.conf.rpmnew'
+    add.call('auth_conf', 'warn',
+             "#{AUTH_CONF} differs from the packaged file. The upgrade keeps it, with its OpenVox Server #{from} rules, and puts the new file beside it as #{beside}. Carry the rule changes over after the upgrade, or in the module that manages the file.",
+             anchor: 'server-and-openvoxdb-changes')
+  end
+end
+
+# 5. Report files, when the default for `reports` changes.
+if data[:reports_default]
+  anchor = 'report-storage-is-now-opt-in'
+  set = (conf || []).select { |section, setting, _, _| setting == 'reports' && %w[main server master].include?(section) }
+  if conf.nil?
+    add.call('report_storage', 'skip', "Could not read #{conf_path}.", anchor: anchor)
+  elsif set.any?
+    add.call('report_storage', 'pass', "reports = #{set.last[2]} is set in #{conf_path} and keeps its value.", anchor: anchor)
+  else
+    cutoff = Time.now - (REPORT_DAYS * 86_400)
+    recent = Dir.glob(File.join(reportdir, '*')).select { |dir| File.directory?(dir) && File.mtime(dir) > cutoff }
+    if recent.any?
+      add.call('report_storage', 'warn',
+               "reports is not set, and #{reportdir} has reports from #{plural(recent.size, 'node')} in the last #{REPORT_DAYS} days. The default changes to #{data[:reports_default]}, so OpenVox #{target} stops writing them. Set reports = store in #{conf_path} to keep them.",
+               anchor: anchor)
+    else
+      add.call('report_storage', 'pass', "reports is not set, and nothing was written to #{reportdir} in the last #{REPORT_DAYS} days.", anchor: anchor)
+    end
+  end
+end
+
+# 6. Deprecation warnings the server has logged.
+if File.readable?(SERVER_LOG)
+  total = 0
+  messages = Hash.new(0)
+  File.foreach(SERVER_LOG, encoding: 'UTF-8') do |raw|
+    line = raw.scrub
+    next unless line.match?(/deprecat/i)
+
+    total += 1
+    # Without the timestamp, the level and the thread, the same warning
+    # from two requests is one message.
+    message = line.sub(/\A\S+\s+(?:[A-Z]+\s+)?(?:\[[^\]]*\]\s+)*/, '').strip[0, 300]
+    messages[message] += 1 if messages.key?(message) || messages.size < 500
+  end
+  if total.positive?
+    top = messages.sort_by { |message, count| [-count, message] }.first(MAX_MESSAGES).map { |message, count| "#{count}x #{message}" }
+    shown = messages.size > MAX_MESSAGES ? ", the #{MAX_MESSAGES} most frequent below" : ''
+    add.call('deprecation_warnings', 'warn',
+             "Deprecation warnings in #{SERVER_LOG}: #{plural(total, 'line')}, #{plural(messages.size, 'distinct message')}#{shown}. Resolve them before the upgrade.",
+             anchor: 'before-you-upgrade', items: top)
+  else
+    add.call('deprecation_warnings', 'pass', "#{SERVER_LOG} mentions no deprecation. It covers the time since the log was last rotated.", anchor: 'before-you-upgrade')
+  end
+else
+  add.call('deprecation_warnings', 'skip', "Could not read #{SERVER_LOG}.", anchor: 'before-you-upgrade')
+end
+
+# 7 and 8. Gems that did not come with the packages.
+added_gems = lambda do |pattern, pkg|
+  files = pkg && package_files(pkg)
+  next nil unless files
+
+  Dir.glob(pattern).reject { |spec| files.include?(spec) }.map { |spec| File.basename(spec, '.gemspec') }.sort
+end
+
+agent_pkg = %w[openvox-agent puppet-agent].find { |pkg| installed[pkg] || installed_version(pkg) }
+gems = added_gems.call(AGENT_GEMS, agent_pkg)
+anchor = 'reinstall-gems-added-to-the-agents-ruby'
+if gems.nil?
+  add.call('agent_gems', 'skip', "Could not list the files of the agent package, so cannot tell which gems were added to the agent's Ruby.", anchor: anchor)
+elsif gems.any?
+  add.call('agent_gems', 'warn',
+           "#{plural(gems.size, 'gem')} added to the agent's Ruby. The Ruby in OpenVox #{target} looks in another directory, so each has to be reinstalled after the upgrade. A gem that the puppet_gem provider manages comes back with the first agent run.",
+           anchor: anchor, items: gems)
+else
+  add.call('agent_gems', 'pass', "No gems added to the agent's Ruby.", anchor: anchor)
+end
+
+gems = added_gems.call(SERVER_GEMS, server_pkg)
+anchor = 'review-ruby-code-for-ruby-40'
+if gems.nil?
+  add.call('server_gems', 'skip', "Could not list the files of #{server_pkg}, so cannot tell which gems were added with puppetserver gem.", anchor: anchor)
+elsif gems.any?
+  add.call('server_gems', 'warn',
+           "#{plural(gems.size, 'gem')} installed with puppetserver gem. These carry over the upgrade; check that each supports the Ruby level of OpenVox Server #{target}.",
+           anchor: anchor, items: gems)
+else
+  add.call('server_gems', 'pass', 'No gems installed with puppetserver gem.', anchor: anchor)
+end
+
+statuses = checks.map { |check| check['status'] }
+overall =
+  if statuses.include?('fail') then 'fail'
+  elsif statuses.include?('warn') || statuses.include?('skip') then 'warn'
+  else 'pass'
+  end
+finish.call('status' => overall, 'checks' => checks)
+RUBY
