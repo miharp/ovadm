@@ -141,7 +141,7 @@ Tasks are the atomic operations that plans compose. The following are implemente
 | Task | Description | Notes |
 |------|-------------|-------|
 | `ovadm::infrastatus` | Return full deployment status as JSON | Summary view for operators |
-| `ovadm::upgrade_check` | Report what a major upgrade will need on a host: platform packages, latest release, removed settings, a modified `auth.conf`, report storage, deprecation warnings, added gems | Read-only; the checks are data keyed by the target major, 9 first |
+| `ovadm::upgrade_check` | Report what a major upgrade will need on a host: platform packages, latest release, removed settings, a modified `auth.conf`, report storage, deprecation warnings, added gems; and in the environments, module metadata, `Deferred` and Ruby patterns | Read-only; the checks are data keyed by the target major, 9 first; `scope` picks the host's checks or the code's |
 | `ovadm::topology` | Report the server's certname and CA, its compilers (`pp_role=openvox_compiler` certificates), and where OpenVoxDB and PostgreSQL are, from files and packages only | Status output; the `topology.json` that `ovadm::backup` stores in the archive |
 
 ### Backup

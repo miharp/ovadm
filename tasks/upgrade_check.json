@@ -1,10 +1,14 @@
 {
-  "description": "Report what a major upgrade of OpenVox Server will need on a host, without changing anything: whether server packages exist for its platform, whether it is on the latest release of its major, settings in puppet.conf that the next major removes, a modified auth.conf, report files that will stop being written, deprecation warnings in the server log, and gems added to the agent's Ruby or with puppetserver gem. Each check is pass, warn, fail or skip (it could not be made) with a link to the upgrade guide; status is the worst of them, and a skip counts as warn. Reports not_installed on a host without OpenVox Server",
+  "description": "Report what a major upgrade of OpenVox Server will need on a host, without changing anything. On the host: whether server packages exist for its platform, whether it is on the latest release of its major, settings in puppet.conf that the next major removes, a modified auth.conf, report files that will stop being written, deprecation warnings in the server log, and gems added to the agent's Ruby or with puppetserver gem. In the code of every environment: modules whose metadata.json excludes the next major, uses of Deferred, and lines of Ruby that match a pattern the next major's Ruby or OpenFact treats differently. Each check is pass, warn, fail, skip (it could not be made) or info (nothing found, which proves nothing) with a link to the upgrade guide; status is the worst of them, and a skip counts as warn. Reports not_installed on a host without OpenVox Server",
   "input_method": "environment",
   "parameters": {
     "ovox_major": {
       "description": "The OpenVox major version to check an upgrade to (default: the major after the installed one). ovadm has checks for 9",
       "type": "Optional[Integer[9]]"
+    },
+    "scope": {
+      "description": "Which checks to make: 'host' for what the host has of its own, 'code' for the environments and their modules, 'all' for both (default: all). ovadm::upgrade_check scans the code on the server only, since the compilers have a copy of it",
+      "type": "Optional[Enum['all', 'host', 'code']]"
     }
   },
   "supports_noop": false

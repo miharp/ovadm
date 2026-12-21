@@ -2,8 +2,8 @@
 
 `ovadm::upgrade` moves a server to a new major version, and its precheck
 confirms that the host can run it: Java, memory, the port, the clock. Neither
-looks at your own settings and files, and for an upgrade from OpenVox 8 to 9
-that is where the work is. `ovadm::upgrade_check` reads them and reports what
+looks at your own settings, files and code, and for an upgrade from OpenVox 8
+to 9 that is where the work is. `ovadm::upgrade_check` reads them and reports what
 the [upgrade guide](https://docs.openvoxproject.org/openvox/9.x/upgrade_major.html)
 tells you to review.
 
@@ -29,29 +29,37 @@ bolt plan run ovadm::upgrade_check \
 The plan checks an upgrade to the major after the one installed. `ovox_major`
 names it instead. ovadm has checks for 9.
 
+The code in the server's environments is scanned as well: every manifest and
+every Ruby file of every module. The compilers serve a copy of that code, so
+it is read on the server only. `skip_code_scan=true` leaves the scan out.
+
 ## Reading the report
 
 ```text
 ovadm 0.16.1
-=== ovox-server.example.com: openvox-server 8.12.1-1+ubuntu24.04 to OpenVox 9 ===
+=== ovox-server.example.com: openvox-server 8.19.0-1+ubuntu24.04 to OpenVox 9 ===
   ✓ server_packages: OpenVox Server 9 packages are built for Ubuntu 24.04.5 LTS.
-  ! latest_release: Not on the latest 8.x release (apt data as of the last apt-get update). Upgrade to it first: what 9 removes may only log a deprecation warning there.
-      openvox-server 8.12.1-1+ubuntu24.04 is installed, 8.13.0-1+ubuntu24.04 is available
-      See https://docs.openvoxproject.org/openvox/9.x/upgrade_major.html#before-you-upgrade
+  ✓ latest_release: The repositories offer nothing newer than openvox-server 8.19.0-1+ubuntu24.04 (apt data as of the last apt-get update).
   ! removed_settings: /etc/puppetlabs/puppet/puppet.conf sets 1 setting that OpenVox 9 removes, and then ignores without a message.
-      pluginsync in [main], line 3
+      pluginsync in [main], line 15
       See https://docs.openvoxproject.org/openvox/9.x/upgrade_major.html#removed-settings
-  ! auth_conf: /etc/puppetlabs/puppetserver/conf.d/auth.conf differs from the packaged file. The upgrade keeps it, with its OpenVox Server 8 rules, and puts the new file beside it as auth.conf.dpkg-dist. Carry the rule changes over after the upgrade, or in the module that manages the file.
-      See https://docs.openvoxproject.org/openvox/9.x/upgrade_major.html#server-and-openvoxdb-changes
-  ✓ report_storage: reports = puppetdb is set in /etc/puppetlabs/puppet/puppet.conf and keeps its value.
-  ! deprecation_warnings: Deprecation warnings in /var/log/puppetlabs/puppetserver/puppetserver.log: 2 lines, 1 distinct message. Resolve them before the upgrade.
-      2x Puppet The function 'hiera' is deprecated in favor of using 'lookup'.
-      See https://docs.openvoxproject.org/openvox/9.x/upgrade_major.html#before-you-upgrade
-  ! agent_gems: 1 gem added to the agent's Ruby. The Ruby in OpenVox 9 looks in another directory, so each has to be reinstalled after the upgrade. A gem that the puppet_gem provider manages comes back with the first agent run.
-      r10k-5.0.2
-      See https://docs.openvoxproject.org/openvox/9.x/upgrade_major.html#reinstall-gems-added-to-the-agents-ruby
+  ✓ auth_conf: /etc/puppetlabs/puppetserver/conf.d/auth.conf is the packaged file, so the upgrade replaces it with the OpenVox Server 9 rules.
+  ✓ report_storage: reports is not set, and nothing was written to /opt/puppetlabs/server/data/puppetserver/reports in the last 7 days.
+  ✓ deprecation_warnings: /var/log/puppetlabs/puppetserver/puppetserver.log mentions no deprecation. It covers the time since the log was last rotated.
+  ✓ agent_gems: No gems added to the agent's Ruby.
   ✓ server_gems: No gems installed with puppetserver gem.
-  5 to review, 3 passed
+  ! module_metadata: The metadata.json of 1 module in 1 environment under /etc/puppetlabs/code/environments does not admit OpenVox 9. Nothing enforces that when a catalog is compiled; it says the release was not tested on 9. Look for a newer release of each.
+      puppet-nginx 8.4.0: openvox >= 8.19.0 < 9.0.0 (production)
+      See https://docs.openvoxproject.org/openvox/9.x/upgrade_major.html#test-then-upgrade
+  ! deferred_functions: Deferred is used in 1 place. OpenVox 9 agents resolve deferred functions before the run starts, so one that needs something the same run installs fails. Check each, or set preprocess_deferred = false on the agents.
+      modules/stdlib/functions/deferrable_epp.pp:10 (production)
+      See https://docs.openvoxproject.org/openvox/9.x/upgrade_major.html#deferred-functions-are-preprocessed-again-by-default
+  ! ruby_code: 2 lines in the modules' Ruby code that the Ruby in OpenVox 9 treats differently. The scan knows a few patterns only; run the modules' unit tests as well.
+      modules/archive/lib/puppet/functions/archive/assemble_nexus_url.rb:3: requires cgi, which no longer comes with the agent (production)
+      modules/stdlib/lib/puppet/parser/functions/base64.rb:38: requires base64, which no longer comes with the agent (production)
+      See https://docs.openvoxproject.org/openvox/9.x/upgrade_major.html#review-ruby-code-for-ruby-40
+  i fact_code: None of the known patterns in 169 Ruby files. That is not a test: the scan knows a few patterns for what the OpenFact in OpenVox 9 treats differently. Run the modules' unit tests.
+  4 to review, 7 passed, 1 for information
 ```
 
 | Mark | Meaning |
@@ -60,13 +68,18 @@ ovadm 0.16.1
 | `!` | Something to review or change. What was found is listed below it, with the section of the guide that explains it. |
 | `✗` | The upgrade cannot go ahead as things are. |
 | `-` | The check could not be made, and the line says why. |
+| `i` | For information. A scan of the Ruby code found none of its patterns, which is not a pass. |
 
 A failed check does not fail the plan: it returns the same results it prints,
-under `upgrade_check`, for a script to read. Each node has a `status`, which
-is the worst of its checks (a skipped check counts as a warning), and each
-check has a `status`, a `detail`, the `items` found and a `guide` link.
+for a script to read, under `upgrade_check` for each node's own checks and
+`code_check` for the code. Each result has a `status`, which is the worst of
+its checks (a skipped check counts as a warning, and information does not
+count), and each check has a `status`, a `detail`, the `items` found and a
+`guide` link.
 
 ## What it checks
+
+On the server and on each compiler:
 
 | Check | What it reads | Result |
 | --- | --- | --- |
@@ -92,19 +105,36 @@ Three of them have limits worth knowing:
   time since the last rotation. Agents log their own deprecation warnings,
   and those are not in it.
 
+In the code on the server, which is every environment under
+`environmentpath`, the directories of its `modulepath`, and the
+`basemodulepath`:
+
+| Check | What it reads | Result |
+| --- | --- | --- |
+| `module_metadata` | The `requirements` in each module's `metadata.json`: the `openvox` entry, or the `puppet` entry where there is none | Lists the modules whose requirement does not admit the new major, such as `< 9.0.0`. Nothing enforces the requirement at compile time; it says the release was not tested there. |
+| `deferred_functions` | Each environment's main manifest (`manifest` in `environment.conf`, or `default_manifest`) and the manifests of its modules | Lists each use of `Deferred`, with file and line. Agents on 9 resolve deferred functions before the run starts, where 8 resolved them as it went. |
+| `ruby_code` | Every `.rb` file under a module's `lib` | Lists the lines that match a known Ruby 4.0 problem: `open` with a pipe, a `require` of `base64`, `multi_json` or the full `cgi`, and a `Net::HTTP` request with a body in a file that sets no `Content-Type`. |
+| `fact_code` | The same files | Lists the lines that match a known OpenFact 6 problem: the deprecated `exec` and `which` calls, the `time_limit` and `limit` options, and the `ldapname` option. |
+
+A finding that is in several environments is listed once, with the names of
+the first three. A check lists at most 100 findings.
+
+The two Ruby checks are a search for patterns, not a test:
+
+- A line that matches is worth a look, and may be fine. A function that
+  requires `base64` and only ever runs on the server is one example.
+- Code that matches nothing may still break. For that reason a scan that
+  finds nothing is reported as information (`i`), not as passed. Run the
+  modules' unit tests on the new Ruby to know.
+
 ## What it does not check
 
 A report with no warnings is not a promise that the upgrade is safe. The plan
-reads the server; the guide lists more:
+reads the server; the guide lists more. In particular it does not look at
+your agents: those on platforms with no packages for the new major, and
+those that relied on the default server name `puppet`, which 9 removes.
+That is planned ([#130](https://github.com/miharp/ovadm/issues/130)).
 
-- **Your code.** Modules whose `metadata.json` excludes the new major,
-  `Deferred` values, and Ruby in custom facts, functions, types and providers
-  that the new Ruby or OpenFact no longer runs.
-- **Your agents.** Agents on platforms with no packages for the new major,
-  and agents that relied on the default server name `puppet`, which 9
-  removes.
-
-Both are planned ([#130](https://github.com/miharp/ovadm/issues/130)). Until then, the
-[upgrade guide](https://docs.openvoxproject.org/openvox/9.x/upgrade_major.html)
+The [upgrade guide](https://docs.openvoxproject.org/openvox/9.x/upgrade_major.html)
 is the list to work through, and [Upgrading](upgrade.md) describes what
 `ovadm::upgrade` does when you are ready.
