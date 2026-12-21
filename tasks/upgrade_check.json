@@ -1,0 +1,11 @@
+{
+  "description": "Report what a major upgrade of OpenVox Server will need on a host, without changing anything: whether server packages exist for its platform, whether it is on the latest release of its major, settings in puppet.conf that the next major removes, a modified auth.conf, report files that will stop being written, deprecation warnings in the server log, and gems added to the agent's Ruby or with puppetserver gem. Each check is pass, warn, fail or skip (it could not be made) with a link to the upgrade guide; status is the worst of them, and a skip counts as warn. Reports not_installed on a host without OpenVox Server",
+  "input_method": "environment",
+  "parameters": {
+    "ovox_major": {
+      "description": "The OpenVox major version to check an upgrade to (default: the major after the installed one). ovadm has checks for 9",
+      "type": "Optional[Integer[9]]"
+    }
+  },
+  "supports_noop": false
+}

@@ -38,6 +38,7 @@ A server plus one or more compilers to distribute compilation load across large 
 |------|-------------|----------|
 | `ovadm::install` | Install a new OpenVox Server deployment | P0 |
 | `ovadm::upgrade` | Upgrade an existing deployment in-place | P0 |
+| `ovadm::upgrade_check` | Report what a major upgrade will need, read-only | P1 |
 | `ovadm::status` | Report health of a running deployment | P0 |
 | `ovadm::add_compiler` | Add a node to the `compiler_hosts` pool | P1 |
 | `ovadm::add_agent` | Install and enroll agent nodes from the workstation | P2 |
@@ -140,6 +141,7 @@ Tasks are the atomic operations that plans compose. The following are implemente
 | Task | Description | Notes |
 |------|-------------|-------|
 | `ovadm::infrastatus` | Return full deployment status as JSON | Summary view for operators |
+| `ovadm::upgrade_check` | Report what a major upgrade will need on a host: platform packages, latest release, removed settings, a modified `auth.conf`, report storage, deprecation warnings, added gems | Read-only; the checks are data keyed by the target major, 9 first |
 | `ovadm::topology` | Report the server's certname and CA, its compilers (`pp_role=openvox_compiler` certificates), and where OpenVoxDB and PostgreSQL are, from files and packages only | Status output; the `topology.json` that `ovadm::backup` stores in the archive |
 
 ### Backup
