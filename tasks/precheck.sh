@@ -33,6 +33,47 @@ else
   os_check=$(printf '{"check":"os_family","status":"pass","detail":"%s"}' "$os_family")
 fi
 
+# --- Packages for the platform ---
+# The platforms a major version has no OpenVox Server packages for, as its
+# upgrade guide lists them. Without this an install or upgrade there fails
+# at the package manager, after the repository has been switched.
+# ovadm::upgrade_check has the same lists, among everything else a major
+# upgrade needs; keep the two in step.
+check_server_packages() {
+  local major="${PT_ovox_major:-}" release="${VERSION_ID:-}" key='' missing=''
+  case "${ID:-}" in
+    ubuntu)                         key="ubuntu ${release}" ;;
+    debian)                         key="debian ${release%%.*}" ;;
+    fedora)                         key="fedora ${release%%.*}" ;;
+    amzn)                           key="amazon ${release%%.*}" ;;
+    rhel|centos|rocky|almalinux|ol) key="el ${release%%.*}" ;;
+    *)
+      case "${ID_LIKE:-}" in
+        *rhel*) key="el ${release%%.*}" ;;
+      esac
+      ;;
+  esac
+  case "$major" in
+    9) missing='|el 7|amazon 2|fedora 42|debian 11|debian 12|ubuntu 25.04|' ;;
+  esac
+
+  local name="${PRETTY_NAME:-$key}"
+  name="${name//[\"\\]/}"
+  local status='pass' detail
+  if [ -z "$major" ]; then
+    detail='no target major version given, so not checked'
+  elif [ -z "$missing" ]; then
+    detail="ovadm has no list of the platforms without OpenVox Server ${major} packages, so not checked"
+  elif [ -n "$key" ] && [[ "$missing" == *"|${key}|"* ]]; then
+    status='fail'
+    detail="No OpenVox Server ${major} packages are built for ${name}. Move the server to a supported platform first"
+    pass=false
+  else
+    detail="${name} is not one of the platforms without OpenVox Server ${major} packages"
+  fi
+  packages_check=$(printf '{"check":"server_packages","status":"%s","detail":"%s"}' "$status" "$detail")
+}
+
 # --- NTP / time sync ---
 # A function, since an agent host is checked for this and the OS only.
 check_ntp() {
@@ -70,6 +111,8 @@ if [ "$role" = 'agent' ]; then
   printf '{"status":"%s","checks":[%s,%s]}\n' "$overall" "$os_check" "$ntp_check"
   exit 0
 fi
+
+check_server_packages
 
 # --- Java ---
 # OpenVox Server 8 runs the system java, which must be 17 or 21. OpenVox
@@ -256,5 +299,5 @@ mem_check=$(printf '{"check":"memory","status":"%s","detail":"%s"}' "$mem_status
 # --- Assemble output ---
 overall=$([ "$pass" = 'true' ] && echo 'pass' || echo 'fail')
 
-printf '{"status":"%s","checks":[%s,%s,%s,%s,%s,%s]}\n' \
-  "$overall" "$os_check" "$java_check" "$port_check" "$fw_check" "$ntp_check" "$mem_check"
+printf '{"status":"%s","checks":[%s,%s,%s,%s,%s,%s,%s]}\n' \
+  "$overall" "$os_check" "$packages_check" "$java_check" "$port_check" "$fw_check" "$ntp_check" "$mem_check"

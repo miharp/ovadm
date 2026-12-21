@@ -1,10 +1,11 @@
 # Checking before a major upgrade
 
 `ovadm::upgrade` moves a server to a new major version, and its precheck
-confirms that the host can run it: Java, memory, the port, the clock. Neither
-looks at your own settings, files and code, and for an upgrade from OpenVox 8
-to 9 that is where the work is. `ovadm::upgrade_check` reads them and reports what
-the [upgrade guide](https://docs.openvoxproject.org/openvox/9.x/upgrade_major.html)
+confirms that the host can run it: packages for the platform, Java, memory,
+the port, the clock. Neither looks at your own settings, files and code, and
+for an upgrade from OpenVox 8 to 9 that is where the work is.
+`ovadm::upgrade_check` reads them and reports what the
+[upgrade guide](https://docs.openvoxproject.org/openvox/9.x/upgrade_major.html)
 tells you to review.
 
 The plan changes nothing. It installs nothing, writes no file and restarts no
