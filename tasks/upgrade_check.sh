@@ -1,9 +1,10 @@
 #!/bin/bash
-# Report what a major upgrade of OpenVox Server will need on this host: the
+# Report what a major upgrade of OpenVox will need on this host: the
 # settings, files and gems the upgrade guide tells an administrator to look
 # at before moving to the next major version. Read-only. Nothing is installed,
 # written or restarted; the package manager is asked what it knows, the files
-# are read where they are.
+# are read where they are, and OpenVoxDB is asked for a fact.
+A
 #
 # The checks are data, keyed by the major version the server moves to (see
 # UPGRADES below), so a later major adds an entry there.
@@ -22,13 +23,14 @@ fi
 
 settings=''
 if command -v puppet >/dev/null 2>&1; then
-  settings=$(puppet config print config reportdir codedir environmentpath basemodulepath default_manifest disable_per_environment_manifest --section server 2>/dev/null || true)
+  settings=$(puppet config print config reportdir codedir environmentpath basemodulepath default_manifest disable_per_environment_manifest confdir certname hostcert hostprivkey localcacert --section server 2>/dev/null || true)
 fi
 
 PUPPET_SETTINGS="$settings" OVOX_MAJOR="${PT_ovox_major:-}" SCOPE="${PT_scope:-all}" "$RUBY" <<'RUBY'
 require 'json'
 require 'open3'
 require 'set'
+require 'socket'
 
 # What an upgrade to each major looks for. `from` is the major the checks
 # are written for, `guide` the page each result links to. The platforms are
@@ -40,8 +42,13 @@ UPGRADES = {
     server_platforms: ['el 8', 'el 9', 'el 10', 'amazon 2023', 'fedora 43', 'fedora 44', 'sles 15', 'sles 16',
                        'debian 13', 'ubuntu 22.04', 'ubuntu 24.04', 'ubuntu 26.04'],
     no_server_platforms: ['el 7', 'amazon 2', 'fedora 42', 'debian 11', 'debian 12', 'ubuntu 25.04'],
+    agent_platforms: ['el 8', 'el 9', 'el 10', 'amazon 2023', 'fedora 43', 'fedora 44', 'fedora 45', 'sles 15', 'sles 16',
+                      'debian 12', 'debian 13', 'ubuntu 22.04', 'ubuntu 24.04', 'ubuntu 26.04'],
+    no_agent_platforms: ['el 7', 'amazon 2', 'fedora 42', 'debian 11', 'ubuntu 25.04'],
     removed_settings: %w[configprint pluginsync data_binding_terminus environment_data_provider],
     reports_default: 'none',
+    # An agent with no server named no longer contacts a host named puppet.
+    server_default_removed: true,
     # Ruby the new major no longer runs as before, found by pattern in the
     # modules' lib directories. Each is `what` to print, where %s is what
     # the `match` on a line captured; a file that matches `unless_file`
@@ -74,6 +81,7 @@ SERVER_GEMS  = '/opt/puppetlabs/server/data/puppetserver/jruby-gems/specificatio
 REPORT_DAYS  = 7
 MAX_MESSAGES = 20
 MAX_ITEMS    = 100
+PDB_TIMEOUT  = 60
 
 def run(*cmd)
   out, _err, status = Open3.capture3(*cmd)
@@ -176,6 +184,60 @@ def platform
       %w[rhel centos rocky almalinux ol].include?(id) || like.include?('rhel') ? "el #{major}" : "#{id} #{version}".strip
     end
   [key, os['PRETTY_NAME'] || "#{id} #{version}".strip]
+end
+
+# The same name for a platform from the `os` fact of a node, and the name to
+# print: "el 7" and "CentOS 7".
+def fact_platform(os)
+  name    = os['name'].to_s
+  release = os['release'].is_a?(Hash) ? os['release'] : {}
+  major   = release['major'].to_s
+  key =
+    case name.downcase
+    when 'ubuntu' then "ubuntu #{major}"
+    when 'debian' then "debian #{major}"
+    when 'fedora' then "fedora #{major}"
+    when 'amazon' then "amazon #{major}"
+    when 'sles', 'sled', 'sles_sap' then "sles #{major}"
+    else
+      os['family'].to_s.casecmp?('redhat') ? "el #{major}" : "#{name.downcase} #{major}".strip
+    end
+  [key, "#{name} #{major}".strip]
+end
+
+# The `os` fact of every active node, from the first OpenVoxDB that
+# answers, as the server reaches it: with its own certificate. An array of
+# { 'certname' => ..., 'value' => { 'name' => ..., 'release' => ... } }.
+# Raises with the last error when none answers.
+def os_facts(urls, tls)
+  require 'net/http'
+  require 'openssl'
+  require 'uri'
+
+  failure = nil
+  urls.each do |url|
+    uri  = URI("#{url.chomp('/')}/pdb/query/v4/facts/os")
+    http = Net::HTTP.new(uri.host, uri.port)
+    http.open_timeout = 10
+    http.read_timeout = PDB_TIMEOUT
+    if uri.scheme == 'https'
+      http.use_ssl     = true
+      http.verify_mode = OpenSSL::SSL::VERIFY_PEER
+      http.ca_file     = tls[:ca]
+      http.cert        = OpenSSL::X509::Certificate.new(File.read(tls[:cert]))
+      http.key         = OpenSSL::PKey.read(File.read(tls[:key]))
+    end
+    response = http.request(Net::HTTP::Get.new(uri))
+    raise "#{url} answered #{response.code}" unless response.is_a?(Net::HTTPSuccess)
+
+    facts = JSON.parse(response.body)
+    raise "#{url} did not answer with a list of facts" unless facts.is_a?(Array)
+
+    return facts
+  rescue StandardError => e
+    failure = "#{url}: #{e.message.lines.first.to_s.strip}"
+  end
+  raise failure || 'no OpenVoxDB to ask'
 end
 
 # puppet.conf as [[section, setting, value, line number], ...].
@@ -299,8 +361,12 @@ environmentpath = code_paths['environmentpath']
 basemodulepath  = code_paths['basemodulepath']
 
 # 'host' is what each server and compiler has of its own, 'code' the
-# environments, which the compilers have a copy of.
-scope = ENV.fetch('SCOPE', 'all')
+# environments, which the compilers have a copy of, and 'fleet' what
+# OpenVoxDB knows of the agents: the three make 'all'. 'agent' is for a node
+# that is an agent only, and checks its own package.
+scope    = ENV.fetch('SCOPE', 'all')
+on_agent = scope == 'agent'
+role     = on_agent ? 'an agent' : 'a server'
 
 result = { 'status' => 'not_installed', 'package' => nil, 'installed_version' => nil, 'ovox_major' => nil, 'platform' => nil, 'checks' => [] }
 finish = lambda do |extra = {}|
@@ -308,8 +374,9 @@ finish = lambda do |extra = {}|
   exit(extra.key?('_error') ? 1 : 0)
 end
 
-# puppetserver is looked for too, as ovadm::get_version does.
-server_pkg = %w[openvox-server puppetserver].find { |pkg| installed_version(pkg) }
+# puppetserver is looked for too, as ovadm::get_version does, and
+# puppet-agent on an agent.
+server_pkg = (on_agent ? %w[openvox-agent puppet-agent] : %w[openvox-server puppetserver]).find { |pkg| installed_version(pkg) }
 finish.call unless server_pkg
 
 server_version = installed_version(server_pkg)
@@ -339,19 +406,67 @@ end
 
 # The rest is written for a server on the major before the target. The
 # one check that says so belongs to the host.
+own = %w[all host agent].include?(scope)
 if server_major >= target
-  add.call('installed_version', 'pass', "#{server_pkg} #{server_version} is already on #{target} or newer. Nothing to check.") unless scope == 'code'
+  add.call('installed_version', 'pass', "#{server_pkg} #{server_version} is already on #{target} or newer. Nothing to check.") if own
   finish.call('status' => 'pass', 'checks' => checks)
 elsif server_major != from
-  unless scope == 'code'
+  if own
     add.call('installed_version', 'fail',
-             "#{server_pkg} #{server_version} is installed, and these checks are for a server on #{from}. Upgrade to the latest #{from}.x first.",
+             "#{server_pkg} #{server_version} is installed, and these checks are for #{role} on #{from}. Upgrade to the latest #{from}.x first.",
              anchor: 'before-you-upgrade')
   end
   finish.call('status' => 'fail', 'checks' => checks)
 end
 
-if scope != 'code'
+conf = puppet_conf(conf_path)
+
+# An order for what is listed, with line 43 of a file before its line 111
+# and Debian 9 before Debian 11.
+natural = ->(text) { text.split(/(\d+)/).map { |part| part.match?(/\A\d+\z/) ? [0, part.to_i, ''] : [1, 0, part] } }
+
+# Settings the target no longer has: on a server, a compiler and an agent.
+removed_settings = lambda do
+  if conf.nil?
+    add.call('removed_settings', 'skip', "Could not read #{conf_path}.", anchor: 'removed-settings')
+  else
+    found = conf.select { |_, setting, _, _| data[:removed_settings].include?(setting) }
+                .map { |section, setting, _, line| "#{setting} in [#{section}], line #{line}" }
+    if found.any?
+      add.call('removed_settings', 'warn',
+               "#{conf_path} sets #{plural(found.size, 'setting')} that OpenVox #{target} removes, and then ignores without a message.",
+               anchor: 'removed-settings', items: found)
+    else
+      add.call('removed_settings', 'pass', "#{conf_path} sets nothing that OpenVox #{target} removes.", anchor: 'removed-settings')
+    end
+  end
+end
+
+# Gems that did not come with a package.
+added_gems = lambda do |pattern, pkg|
+  files = pkg && package_files(pkg)
+  next nil unless files
+
+  Dir.glob(pattern).reject { |spec| files.include?(spec) }.map { |spec| File.basename(spec, '.gemspec') }.sort
+end
+
+# Gems added to the agent's Ruby: on every node, since each has an agent.
+agent_gems = lambda do
+  agent_pkg = %w[openvox-agent puppet-agent].find { |pkg| installed_version(pkg) }
+  gems = added_gems.call(AGENT_GEMS, agent_pkg)
+  anchor = 'reinstall-gems-added-to-the-agents-ruby'
+  if gems.nil?
+    add.call('agent_gems', 'skip', "Could not list the files of the agent package, so cannot tell which gems were added to the agent's Ruby.", anchor: anchor)
+  elsif gems.any?
+    add.call('agent_gems', 'warn',
+             "#{plural(gems.size, 'gem')} added to the agent's Ruby. The Ruby in OpenVox #{target} looks in another directory, so each has to be reinstalled after the upgrade. A gem that the puppet_gem provider manages comes back with the first agent run.",
+             anchor: anchor, items: gems)
+  else
+    add.call('agent_gems', 'pass', "No gems added to the agent's Ruby.", anchor: anchor)
+  end
+end
+
+if %w[all host].include?(scope)
   # 1. Packages for this platform.
   if data[:no_server_platforms].include?(platform_key)
     add.call('server_packages', 'fail',
@@ -408,20 +523,7 @@ if scope != 'code'
   end
 
   # 3. Settings the target no longer has.
-  conf = puppet_conf(conf_path)
-  if conf.nil?
-    add.call('removed_settings', 'skip', "Could not read #{conf_path}.", anchor: 'removed-settings')
-  else
-    found = conf.select { |_, setting, _, _| data[:removed_settings].include?(setting) }
-                .map { |section, setting, _, line| "#{setting} in [#{section}], line #{line}" }
-    if found.any?
-      add.call('removed_settings', 'warn',
-               "#{conf_path} sets #{plural(found.size, 'setting')} that OpenVox #{target} removes, and then ignores without a message.",
-               anchor: 'removed-settings', items: found)
-    else
-      add.call('removed_settings', 'pass', "#{conf_path} sets nothing that OpenVox #{target} removes.", anchor: 'removed-settings')
-    end
-  end
+  removed_settings.call
 
   # 4. A modified auth.conf keeps the rules it has.
   # A file that differs is a line of flags and a path, and rpm exits non-zero
@@ -496,25 +598,7 @@ if scope != 'code'
   end
 
   # 7 and 8. Gems that did not come with the packages.
-  added_gems = lambda do |pattern, pkg|
-    files = pkg && package_files(pkg)
-    next nil unless files
-
-    Dir.glob(pattern).reject { |spec| files.include?(spec) }.map { |spec| File.basename(spec, '.gemspec') }.sort
-  end
-
-  agent_pkg = %w[openvox-agent puppet-agent].find { |pkg| installed[pkg] || installed_version(pkg) }
-  gems = added_gems.call(AGENT_GEMS, agent_pkg)
-  anchor = 'reinstall-gems-added-to-the-agents-ruby'
-  if gems.nil?
-    add.call('agent_gems', 'skip', "Could not list the files of the agent package, so cannot tell which gems were added to the agent's Ruby.", anchor: anchor)
-  elsif gems.any?
-    add.call('agent_gems', 'warn',
-             "#{plural(gems.size, 'gem')} added to the agent's Ruby. The Ruby in OpenVox #{target} looks in another directory, so each has to be reinstalled after the upgrade. A gem that the puppet_gem provider manages comes back with the first agent run.",
-             anchor: anchor, items: gems)
-  else
-    add.call('agent_gems', 'pass', "No gems added to the agent's Ruby.", anchor: anchor)
-  end
+  agent_gems.call
 
   gems = added_gems.call(SERVER_GEMS, server_pkg)
   anchor = 'review-ruby-code-for-ruby-40'
@@ -529,7 +613,7 @@ if scope != 'code'
   end
 end
 
-if scope != 'host'
+if %w[all code].include?(scope)
   # What was found, by check, as the text of the finding and where it is.
   found = Hash.new { |hash, check| hash[check] = Hash.new { |texts, text| texts[text] = [] } }
   scanned = Hash.new(0)
@@ -590,9 +674,7 @@ if scope != 'host'
     end
   end
 
-  # Findings as items, the same finding in several environments once, with
-  # line 43 of a file before its line 111.
-  natural = ->(text) { text.split(/(\d+)/).map { |part| part.match?(/\A\d+\z/) ? [0, part.to_i, ''] : [1, 0, part] } }
+  # Findings as items, the same finding in several environments once.
   listed = lambda do |check|
     items = found[check].sort_by { |text, _| natural.call(text) }.map { |text, labels| "#{text} #{places(labels)}" }
     more = items.size > MAX_ITEMS ? " The first #{MAX_ITEMS} are below." : ''
@@ -638,6 +720,94 @@ if scope != 'host'
       end
     end
   end
+end
+
+# The agents OpenVoxDB knows of, by platform. Optional: a server that sends
+# nothing to OpenVoxDB has no list of its agents, and that is not a finding.
+if %w[all fleet].include?(scope)
+  anchor = 'before-you-upgrade'
+  confdir  = settings['confdir'] || File.dirname(conf_path)
+  pdb_conf = File.join(confdir, 'puppetdb.conf')
+  urls = (puppet_conf(pdb_conf) || []).select { |section, setting, _, _| section == 'main' && setting == 'server_urls' }
+                                      .flat_map { |_, _, value, _| value.split(',') }.map(&:strip).reject(&:empty?)
+  if urls.empty?
+    add.call('agent_platforms', 'info',
+             "The server sends nothing to OpenVoxDB (no server_urls in #{pdb_conf}), so there is no list of agents to check the platforms of.",
+             anchor: anchor)
+  else
+    certname = settings['certname'] || Socket.gethostname.downcase
+    ssldir   = File.join(confdir, 'ssl')
+    tls = {
+      ca: settings['localcacert'] || File.join(ssldir, 'certs', 'ca.pem'),
+      cert: settings['hostcert'] || File.join(ssldir, 'certs', "#{certname}.pem"),
+      key: settings['hostprivkey'] || File.join(ssldir, 'private_keys', "#{certname}.pem"),
+    }
+    facts = begin
+      os_facts(urls, tls)
+    rescue StandardError => e
+      add.call('agent_platforms', 'skip', "Could not ask OpenVoxDB for the agents' platforms. #{e.message}", anchor: anchor)
+      nil
+    end
+
+    if facts
+      nodes = facts.select { |fact| fact.is_a?(Hash) && fact['value'].is_a?(Hash) }
+      dropped = Hash.new { |hash, name| hash[name] = [] }
+      nodes.each do |fact|
+        key, name = fact_platform(fact['value'])
+        dropped[name] << fact['certname'].to_s if data[:no_agent_platforms].include?(key)
+      end
+      if nodes.empty?
+        add.call('agent_platforms', 'skip', "OpenVoxDB at #{urls.join(', ')} has the os fact of no node.", anchor: anchor)
+      elsif dropped.any?
+        items = dropped.sort_by { |name, _| natural.call(name) }.map { |name, names| "#{name}: #{plural(names.size, 'agent')} #{places(names.sort)}" }
+        add.call('agent_platforms', 'warn',
+                 "#{plural(dropped.values.sum(&:size), 'agent')} of the #{nodes.size} in OpenVoxDB #{dropped.values.sum(&:size) == 1 ? 'is' : 'are'} on a platform with no OpenVox #{target} packages. Each needs a new platform before its agent can be upgraded.",
+                 anchor: anchor, items: items)
+      else
+        add.call('agent_platforms', 'pass', "None of the #{plural(nodes.size, 'agent')} in OpenVoxDB is on a platform that OpenVox #{target} has no packages for.", anchor: anchor)
+      end
+    end
+  end
+end
+
+# A node that is an agent only: its platform, how it finds its server, and
+# what the servers are checked for that an agent has too.
+if on_agent
+  if data[:no_agent_platforms].include?(platform_key)
+    add.call('agent_packages', 'fail',
+             "No OpenVox #{target} agent packages are built for #{platform_name}. Move the node to a supported platform before upgrading its agent.",
+             anchor: 'before-you-upgrade')
+  elsif data[:agent_platforms].include?(platform_key)
+    add.call('agent_packages', 'pass', "OpenVox #{target} agent packages are built for #{platform_name}.", anchor: 'before-you-upgrade')
+  else
+    add.call('agent_packages', 'warn',
+             "ovadm does not know whether OpenVox #{target} agent packages are built for #{platform_name}. Check the supported platforms page.",
+             anchor: 'before-you-upgrade')
+  end
+
+  # What tells the agent which server to contact. [agent] wins over [main].
+  if data[:server_default_removed]
+    anchor = 'agents-no-longer-default-to-a-server-named-puppet'
+    setting = lambda do |name|
+      %w[agent main].filter_map { |section| (conf || []).reverse.find { |in_section, key, value, _| in_section == section && key == name && !value.empty? } }.first
+    end
+    named = setting.call('server') || setting.call('server_list')
+    srv   = setting.call('use_srv_records')
+    if conf.nil?
+      add.call('server_setting', 'skip', "Could not read #{conf_path}.", anchor: anchor)
+    elsif named
+      add.call('server_setting', 'pass', "#{named[1]} = #{named[2]} is set in [#{named[0]}] of #{conf_path}.", anchor: anchor)
+    elsif srv && srv[2].casecmp?('true')
+      add.call('server_setting', 'pass', "use_srv_records is set in [#{srv[0]}] of #{conf_path}, so the agent finds its server through DNS SRV records.", anchor: anchor)
+    else
+      add.call('server_setting', 'fail',
+               "#{conf_path} sets neither server nor server_list, and SRV records are not in use, so this agent contacts the OpenVox #{from} default, a host named puppet. OpenVox #{target} has no default, and the agent fails. Set it before the upgrade: puppet config set server <NAME> --section main",
+               anchor: anchor)
+    end
+  end
+
+  removed_settings.call
+  agent_gems.call
 end
 
 statuses = checks.map { |check| check['status'] }

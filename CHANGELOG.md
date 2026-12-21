@@ -29,7 +29,14 @@ Notable changes to ovadm are recorded here. The format follows
   environments is listed once. A Ruby scan that finds nothing is reported
   as information, not as passed: the patterns are a search, not a test.
   The compilers' copy of the code is not scanned, and `skip_code_scan`
-  leaves the scan out. The agents are not checked yet (#130).
+  leaves the scan out (#130).
+- `ovadm::upgrade_check` also looks at the agents. Where the server sends
+  data to OpenVoxDB, it asks OpenVoxDB for the platform of every node and
+  lists the agents on one with no packages for the next major. With the
+  new `agent_hosts` parameter it checks each agent named: whether agent
+  packages exist for its platform, whether `puppet.conf` tells it which
+  server to contact, now that 9 no longer falls back to a host named
+  `puppet`, the removed settings and the gems added to its Ruby (#130).
 
 ## [0.16.1] - 2026-12-08
 

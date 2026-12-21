@@ -46,7 +46,7 @@
 * [`set_csr_attributes`](#set_csr_attributes): Set pp_role in csr_attributes.yaml (the agent's csr_attributes setting, by default /etc/puppetlabs/puppet/csr_attributes.yaml) so the node's
 * [`sign_csr`](#sign_csr): Sign a pending CSR on the OpenVox CA server; already_signed when the CA holds a signed certificate and no request, and a failure otherwise
 * [`topology`](#topology): Report the deployment topology from the primary server: certname and whether it is the CA, the compilers (signed certificates carrying pp_rol
-* [`upgrade_check`](#upgrade_check): Report what a major upgrade of OpenVox Server will need on a host, without changing anything. On the host: whether server packages exist for
+* [`upgrade_check`](#upgrade_check): Report what a major upgrade of OpenVox will need on a host, without changing anything. On a server or compiler: whether server packages exist
 * [`wait_until_service_ready`](#wait_until_service_ready): Poll until puppetserver responds on port 8140, and with puppetdb=true until OpenVoxDB responds on its plain-text port as well, or a timeout e
 
 ### Plans
@@ -709,7 +709,7 @@ Report the deployment topology from the primary server: certname and whether it 
 
 ### <a name="upgrade_check"></a>`upgrade_check`
 
-Report what a major upgrade of OpenVox Server will need on a host, without changing anything. On the host: whether server packages exist for its platform, whether it is on the latest release of its major, settings in puppet.conf that the next major removes, a modified auth.conf, report files that will stop being written, deprecation warnings in the server log, and gems added to the agent's Ruby or with puppetserver gem. In the code of every environment: modules whose metadata.json excludes the next major, uses of Deferred, and lines of Ruby that match a pattern the next major's Ruby or OpenFact treats differently. Each check is pass, warn, fail, skip (it could not be made) or info (nothing found, which proves nothing) with a link to the upgrade guide; status is the worst of them, and a skip counts as warn. Reports not_installed on a host without OpenVox Server
+Report what a major upgrade of OpenVox will need on a host, without changing anything. On a server or compiler: whether server packages exist for its platform, whether it is on the latest release of its major, settings in puppet.conf that the next major removes, a modified auth.conf, report files that will stop being written, deprecation warnings in the server log, and gems added to the agent's Ruby or with puppetserver gem. In the code of every environment: modules whose metadata.json excludes the next major, uses of Deferred, and lines of Ruby that match a pattern the next major's Ruby or OpenFact treats differently. Of the agents OpenVoxDB knows: those on a platform with no packages for the next major. On an agent: whether agent packages exist for its platform, whether anything tells it which server to contact, removed settings, and gems added to its Ruby. Each check is pass, warn, fail, skip (it could not be made) or info (a note and not a result: a scan that found nothing, or a check that does not apply) with a link to the upgrade guide; status is the worst of them, and a skip counts as warn. Reports not_installed on a host without OpenVox Server, or with scope 'agent' without the agent
 
 **Supports noop?** false
 
@@ -723,9 +723,9 @@ The OpenVox major version to check an upgrade to (default: the major after the i
 
 ##### `scope`
 
-Data type: `Optional[Enum['all', 'host', 'code']]`
+Data type: `Optional[Enum['all', 'host', 'code', 'fleet', 'agent']]`
 
-Which checks to make: 'host' for what the host has of its own, 'code' for the environments and their modules, 'all' for both (default: all). ovadm::upgrade_check scans the code on the server only, since the compilers have a copy of it
+Which checks to make: 'host' for what a server or compiler has of its own, 'code' for the environments and their modules, 'fleet' for the platforms of the agents in OpenVoxDB, asked as the server asks it, 'all' for the three (default: all), or 'agent' for a node that is an agent only. ovadm::upgrade_check makes the 'code' and 'fleet' checks on the server only, since the compilers have a copy of the code and report to the same OpenVoxDB
 
 ### <a name="wait_until_service_ready"></a>`wait_until_service_ready`
 
@@ -1670,16 +1670,17 @@ Default value: `[]`
 ### <a name="ovadm--upgrade_check"></a>`ovadm::upgrade_check`
 
 Looks at what `ovadm::upgrade` and its precheck do not: the settings, files
-and gems on the server, and the code in its environments, that the upgrade
-guide tells you to review before moving to the next major version. Each
-check is reported as passed (✓), a warning (!), a failure (✗), skipped (-,
-it could not be made) or for information (i, nothing was found, which
-proves nothing), and every warning and failure names the section of the
-guide that explains it. Nothing is installed, written or restarted, so the
-plan can run weeks ahead of the upgrade and as often as you like.
+and gems on the server, the code in its environments and the platforms of
+its agents, that the upgrade guide tells you to review before moving to the
+next major version. Each check is reported as passed (✓), a warning (!), a
+failure (✗), skipped (-, it could not be made) or for information (i, a
+note and not a result), and every warning and failure names the section of
+the guide that explains it. Nothing is installed, written or restarted, so
+the plan can run weeks ahead of the upgrade and as often as you like.
 
 A report with no warnings is not a promise that the upgrade is safe. The
-plan checks what can be read from the server; the guide lists the rest.
+plan checks what can be read from the nodes it is given; the guide lists
+the rest.
 
 #### Parameters
 
@@ -1687,6 +1688,7 @@ The following parameters are available in the `ovadm::upgrade_check` plan:
 
 * [`server_host`](#-ovadm--upgrade_check--server_host)
 * [`compiler_hosts`](#-ovadm--upgrade_check--compiler_hosts)
+* [`agent_hosts`](#-ovadm--upgrade_check--agent_hosts)
 * [`ovox_major`](#-ovadm--upgrade_check--ovox_major)
 * [`skip_code_scan`](#-ovadm--upgrade_check--skip_code_scan)
 
@@ -1694,7 +1696,9 @@ The following parameters are available in the `ovadm::upgrade_check` plan:
 
 Data type: `TargetSpec`
 
-The OpenVox Server node. Its environments are the code that is scanned.
+The OpenVox Server node. Its environments are the code that is scanned,
+and where it sends data to OpenVoxDB, it asks OpenVoxDB for the platform
+of every agent.
 
 ##### <a name="-ovadm--upgrade_check--compiler_hosts"></a>`compiler_hosts`
 
@@ -1702,6 +1706,17 @@ Data type: `Optional[TargetSpec]`
 
 Compiler pool nodes to check as well (Large topology). Each has its own
 puppet.conf, auth.conf and gems. Their copy of the code is not scanned.
+
+Default value: `undef`
+
+##### <a name="-ovadm--upgrade_check--agent_hosts"></a>`agent_hosts`
+
+Data type: `Optional[TargetSpec]`
+
+Agent nodes to check as well: whether agent packages exist for the
+platform, whether anything tells the agent which server to contact, the
+removed settings and the gems added to its Ruby. Linux nodes only. A node
+that cannot be reached is reported and does not stop the plan.
 
 Default value: `undef`
 

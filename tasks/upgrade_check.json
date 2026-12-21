@@ -1,5 +1,5 @@
 {
-  "description": "Report what a major upgrade of OpenVox Server will need on a host, without changing anything. On the host: whether server packages exist for its platform, whether it is on the latest release of its major, settings in puppet.conf that the next major removes, a modified auth.conf, report files that will stop being written, deprecation warnings in the server log, and gems added to the agent's Ruby or with puppetserver gem. In the code of every environment: modules whose metadata.json excludes the next major, uses of Deferred, and lines of Ruby that match a pattern the next major's Ruby or OpenFact treats differently. Each check is pass, warn, fail, skip (it could not be made) or info (nothing found, which proves nothing) with a link to the upgrade guide; status is the worst of them, and a skip counts as warn. Reports not_installed on a host without OpenVox Server",
+  "description": "Report what a major upgrade of OpenVox will need on a host, without changing anything. On a server or compiler: whether server packages exist for its platform, whether it is on the latest release of its major, settings in puppet.conf that the next major removes, a modified auth.conf, report files that will stop being written, deprecation warnings in the server log, and gems added to the agent's Ruby or with puppetserver gem. In the code of every environment: modules whose metadata.json excludes the next major, uses of Deferred, and lines of Ruby that match a pattern the next major's Ruby or OpenFact treats differently. Of the agents OpenVoxDB knows: those on a platform with no packages for the next major. On an agent: whether agent packages exist for its platform, whether anything tells it which server to contact, removed settings, and gems added to its Ruby. Each check is pass, warn, fail, skip (it could not be made) or info (a note and not a result: a scan that found nothing, or a check that does not apply) with a link to the upgrade guide; status is the worst of them, and a skip counts as warn. Reports not_installed on a host without OpenVox Server, or with scope 'agent' without the agent",
   "input_method": "environment",
   "parameters": {
     "ovox_major": {
@@ -7,8 +7,8 @@
       "type": "Optional[Integer[9]]"
     },
     "scope": {
-      "description": "Which checks to make: 'host' for what the host has of its own, 'code' for the environments and their modules, 'all' for both (default: all). ovadm::upgrade_check scans the code on the server only, since the compilers have a copy of it",
-      "type": "Optional[Enum['all', 'host', 'code']]"
+      "description": "Which checks to make: 'host' for what a server or compiler has of its own, 'code' for the environments and their modules, 'fleet' for the platforms of the agents in OpenVoxDB, asked as the server asks it, 'all' for the three (default: all), or 'agent' for a node that is an agent only. ovadm::upgrade_check makes the 'code' and 'fleet' checks on the server only, since the compilers have a copy of the code and report to the same OpenVoxDB",
+      "type": "Optional[Enum['all', 'host', 'code', 'fleet', 'agent']]"
     }
   },
   "supports_noop": false
