@@ -63,7 +63,7 @@ checked.
 ## Reading the report
 
 ```text
-ovadm 0.16.1
+ovadm 0.17.0
 === ovox-server.example.com: openvox-server 8.19.0-1+ubuntu24.04 to OpenVox 9 ===
   ✓ server_packages: OpenVox Server 9 packages are built for Ubuntu 24.04.5 LTS.
   ✓ latest_release: The repositories offer nothing newer than openvox-server 8.19.0-1+ubuntu24.04 (apt data as of the last apt-get update).
