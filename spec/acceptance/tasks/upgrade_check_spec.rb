@@ -139,6 +139,13 @@ RSpec.describe 'ovadm::upgrade_check task' do
     end
   end
 
+  it 'writes its result and nothing else' do
+    write('/tmp/upgrade_check.sh', File.read(File.expand_path('../../../tasks/upgrade_check.sh', __dir__)))
+    output = run_shell('bash /tmp/upgrade_check.sh; rm -f /tmp/upgrade_check.sh')
+    expect(output['stderr']).to eq('')
+    expect(JSON.parse(output['stdout'])).to include('status')
+  end
+
   context 'with the agent Ruby' do
     before(:context) do
       link_agent_ruby
@@ -449,11 +456,11 @@ RSpec.describe 'ovadm::upgrade_check task' do
           )
         end
 
-        it 'makes the host checks and the code checks by default' do
+        it 'makes the host checks, the code checks and the check of the agents by default' do
           checks = run_bolt_task('ovadm::upgrade_check').result['checks'].map { |c| c['check'] }
           expect(checks.first).to eq('server_packages')
-          expect(checks.last(4)).to eq(%w[module_metadata deferred_functions ruby_code fact_code])
-          expect(checks.length).to eq(12)
+          expect(checks.last(5)).to eq(%w[module_metadata deferred_functions ruby_code fact_code agent_platforms])
+          expect(checks.length).to eq(13)
         end
       end
 
@@ -570,6 +577,442 @@ RSpec.describe 'ovadm::upgrade_check task' do
         clean_server(version: '9.1.0-1')
         result = code_task('ovox_major' => 9)
         expect(result.result).to include('status' => 'pass', 'checks' => [])
+      end
+    end
+
+    context 'the agents in OpenVoxDB' do
+      pdb_conf = '/etc/puppetlabs/puppet/puppetdb.conf'
+      pdb_dir  = '/tmp/fake-pdb'
+      ssl      = '/etc/puppetlabs/puppet/ssl'
+
+      # A stand-in for OpenVoxDB: it answers every request with facts.json
+      # and the status in `status`, and notes the request line and the
+      # subject of the client's certificate. With `tls` it serves with the
+      # host's certificate and takes no client without one from the same CA.
+      pdb_server = <<~'RB'
+        require 'openssl'
+        require 'socket'
+
+        port, dir, tls = ARGV
+        server = TCPServer.new('0.0.0.0', port.to_i)
+        if tls
+          ssl, certname = '/etc/puppetlabs/puppet/ssl', Socket.gethostname
+          context = OpenSSL::SSL::SSLContext.new
+          context.cert        = OpenSSL::X509::Certificate.new(File.read("#{ssl}/certs/#{certname}.pem"))
+          context.key         = OpenSSL::PKey.read(File.read("#{ssl}/private_keys/#{certname}.pem"))
+          context.ca_file     = "#{ssl}/certs/ca.pem"
+          context.verify_mode = OpenSSL::SSL::VERIFY_PEER | OpenSSL::SSL::VERIFY_FAIL_IF_NO_PEER_CERT
+          server = OpenSSL::SSL::SSLServer.new(server, context)
+        end
+        loop do
+          client = begin
+            server.accept
+          rescue StandardError
+            next
+          end
+          begin
+            request = client.gets
+            next if request.nil?
+
+            nil while (line = client.gets) && line != "\r\n"
+            File.write("#{dir}/request", request)
+            File.write("#{dir}/peer", client.respond_to?(:peer_cert) && client.peer_cert ? client.peer_cert.subject.to_s : '')
+            status = File.exist?("#{dir}/status") ? File.read("#{dir}/status").strip : '200 OK'
+            body = File.exist?("#{dir}/facts.json") ? File.read("#{dir}/facts.json") : '[]'
+            client.write("HTTP/1.1 #{status}\r\nContent-Type: application/json\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
+          rescue StandardError => e
+            warn e.message
+          ensure
+            client.close
+          end
+        end
+      RB
+
+      define_method(:start_pdb) do |port, tls: false|
+        write("#{pdb_dir}/server.rb", pdb_server)
+        out = run_shell(<<~SH)
+          cd #{pdb_dir}
+          nohup #{CaFixture::AGENT_RUBY} server.rb #{port} #{pdb_dir} #{tls ? 'tls' : ''} > server-#{port}.log 2>&1 &
+          echo $! >> pids
+          for _ in $(seq 1 50); do
+            if (exec 3<>/dev/tcp/127.0.0.1/#{port}) 2>/dev/null; then exit 0; fi
+            sleep 0.1
+          done
+          cat server-#{port}.log
+          exit 1
+        SH
+        raise "the stand-in for OpenVoxDB did not start: #{out}" unless out['exit_code']&.zero?
+      end
+
+      define_method(:stop_pdb) do
+        run_shell("if [ -f #{pdb_dir}/pids ]; then while read -r pid; do kill \"$pid\" 2>/dev/null; done < #{pdb_dir}/pids; fi; rm -rf #{pdb_dir}")
+      end
+
+      # The os fact of a node, as OpenVoxDB returns it.
+      define_method(:os_fact) do |certname, name, major, family: 'RedHat'|
+        { 'certname' => certname, 'environment' => 'production', 'name' => 'os',
+          'value' => { 'name' => name, 'family' => family, 'release' => { 'major' => major, 'full' => major } } }
+      end
+
+      define_method(:nodes) { |facts| write("#{pdb_dir}/facts.json", "#{JSON.generate(facts)}\n") }
+      define_method(:fleet_task) { |params = {}| task({ 'scope' => 'fleet' }.merge(params)) }
+
+      before(:context) do
+        clean_server
+        run_shell("mkdir -p #{pdb_dir}")
+        start_pdb(18_080)
+      end
+
+      before do
+        run_shell("rm -f #{pdb_dir}/status #{pdb_dir}/request #{pdb_dir}/peer")
+        write(pdb_conf, "[main]\nserver_urls = http://127.0.0.1:18080\nsoft_write_failure = false\n")
+      end
+
+      after(:context) { stop_pdb }
+
+      context 'on a server with no puppetdb.conf' do
+        routes = '/etc/puppetlabs/puppet/routes.yaml'
+
+        before { run_shell("rm -f #{pdb_conf} #{routes}") }
+
+        after(:context) do
+          run_shell("rm -f #{routes}")
+          clean_server
+        end
+
+        it 'has nothing to say of the agents of a server that sends nothing to OpenVoxDB, and does not count that' do
+          write(conf, "[main]\ncertname = ovox.example.com\nstoreconfigs_backend = puppetdb\n\n[server]\nreports = store, http\n\n[agent]\nreports = puppetdb\n")
+          write(routes, "---\nagent:\n  facts:\n    terminus: puppetdb\nserver:\n  facts:\n    terminus: yaml\n")
+          result = fleet_task
+          expect(result.exit_code).to eq(0)
+          expect(result.result['checks']).to match(
+            [a_hash_including('check' => 'agent_platforms', 'status' => 'info',
+                              'detail' => a_string_matching(/sends nothing to OpenVoxDB \(no #{pdb_conf}, and no puppetdb terminus in #{conf} or #{routes}\)/))]
+          )
+          expect(result.result['status']).to eq('pass')
+        end
+
+        # The terminus goes to https://puppetdb:8081 when nothing names
+        # another, and no host of that name answers in the container.
+        {
+          'reports' => "[server]\nreports = \"store,puppetdb\"\n",
+          'storeconfigs' => "[master]\nstoreconfigs = true\nstoreconfigs_backend = puppetdb\n",
+        }.each do |setting, settings|
+          it "asks the default OpenVoxDB of a server that sends to it through #{setting}" do
+            write(conf, "[main]\ncertname = ovox.example.com\n\n#{settings}")
+            result = fleet_task
+            expect(check(result, 'agent_platforms')).to include(
+              'status' => 'skip',
+              'detail' => a_string_matching(%r{Could not ask OpenVoxDB .* https://puppetdb:8081: .* is where the server sends by default: #{pdb_conf} names no server_urls\.})
+            )
+            expect(result.result['status']).to eq('warn')
+          end
+        end
+
+        it 'asks the default OpenVoxDB of a server that sends to it through routes.yaml' do
+          write(conf, "[main]\ncertname = ovox.example.com\n")
+          write(routes, "---\nserver:\n  facts:\n    terminus: puppetdb\n    cache: yaml\n")
+          expect(check(fleet_task, 'agent_platforms')).to include('status' => 'skip', 'detail' => a_string_matching(%r{https://puppetdb:8081: }))
+        end
+
+        it 'looks for routes.yaml where puppet says it is' do
+          write(conf, "[main]\ncertname = ovox.example.com\n")
+          write('/srv/conf/routes.yaml', "---\nmaster:\n  catalog:\n    cache: puppetdb\n")
+          write('/usr/local/sbin/puppet', "#!/bin/bash\nprintf 'route_file = /srv/conf/routes.yaml\\n'\n")
+          run_shell('chmod 0755 /usr/local/sbin/puppet')
+          expect(check(fleet_task, 'agent_platforms')).to include('status' => 'skip', 'detail' => a_string_matching(%r{https://puppetdb:8081: }))
+          run_shell('rm -rf /usr/local/sbin/puppet /srv/conf')
+        end
+      end
+
+      it 'asks the default OpenVoxDB when puppetdb.conf names no server_urls' do
+        write(conf, "[main]\ncertname = ovox.example.com\n")
+        write(pdb_conf, "[main]\nsoft_write_failure = true\n")
+        expect(check(fleet_task, 'agent_platforms')).to include('status' => 'skip', 'detail' => a_string_matching(%r{https://puppetdb:8081: .* by default}))
+        clean_server
+      end
+
+      it 'lists the agents on a platform the major has no packages for, by platform' do
+        nodes([
+                os_fact('web01.example.com', 'CentOS', '7'),
+                os_fact('db02.example.com', 'RedHat', '7'),
+                os_fact('db01.example.com', 'RedHat', '7'),
+                os_fact('old.example.com', 'Debian', '11', family: 'Debian'),
+                os_fact('lambda.example.com', 'Amazon', '2'),
+                os_fact('build.example.com', 'Ubuntu', '25.04', family: 'Debian'),
+                os_fact('fedora.example.com', 'Fedora', '42'),
+                os_fact('new01.example.com', 'Debian', '12', family: 'Debian'),
+                os_fact('new02.example.com', 'Rocky', '9'),
+                os_fact('new03.example.com', 'Ubuntu', '24.04', family: 'Debian'),
+                os_fact('new04.example.com', 'Amazon', '2023'),
+                os_fact('win01.example.com', 'windows', '2022', family: 'windows'),
+              ])
+        result = fleet_task
+        expect(check(result, 'agent_platforms')).to include(
+          'status' => 'warn',
+          'detail' => a_string_matching(/\A7 agents of the 12 in OpenVoxDB are on a platform with no OpenVox 9 packages\./),
+          'items' => [
+            'Amazon 2: 1 agent (lambda.example.com)',
+            'CentOS 7: 1 agent (web01.example.com)',
+            'Debian 11: 1 agent (old.example.com)',
+            'Fedora 42: 1 agent (fedora.example.com)',
+            'RedHat 7: 2 agents (db01.example.com, db02.example.com)',
+            'Ubuntu 25.04: 1 agent (build.example.com)',
+          ],
+          'guide' => "#{guide}#before-you-upgrade"
+        )
+        expect(result.result['status']).to eq('warn')
+        expect(run_shell("cat #{pdb_dir}/request")['stdout']).to start_with('GET /pdb/query/v4/facts/os ')
+      end
+
+      it 'names the first three agents of a platform and counts the rest' do
+        nodes((1..12).map { |n| os_fact(format('el7-%02d.example.com', n), 'CentOS', '7') } + [os_fact('new.example.com', 'Rocky', '9')])
+        expect(check(fleet_task, 'agent_platforms')).to include(
+          'detail' => a_string_matching(/\A12 agents of the 13 /),
+          'items' => ['CentOS 7: 12 agents (el7-01.example.com, el7-02.example.com, el7-03.example.com and 9 more)']
+        )
+      end
+
+      it 'passes when every agent is on a platform the major has packages for' do
+        nodes([os_fact('a.example.com', 'Rocky', '9'), os_fact('b.example.com', 'Debian', '12', family: 'Debian'), os_fact('c.example.com', 'Darwin', '24', family: 'Darwin')])
+        result = fleet_task
+        expect(check(result, 'agent_platforms')).to include('status' => 'pass', 'detail' => 'None of the 3 agents in OpenVoxDB is on a platform that OpenVox 9 has no packages for.')
+        expect(result.result['status']).to eq('pass')
+      end
+
+      it 'makes this check only, and not the one of the installed version' do
+        nodes([os_fact('a.example.com', 'Rocky', '9')])
+        expect(fleet_task.result['checks'].map { |c| c['check'] }).to eq(['agent_platforms'])
+        clean_server(version: '9.1.0-1')
+        expect(fleet_task('ovox_major' => 9).result).to include('status' => 'pass', 'checks' => [])
+        clean_server
+      end
+
+      it 'skips the check when OpenVoxDB refuses the request, and says what it answered' do
+        write("#{pdb_dir}/status", "403 Forbidden\n")
+        result = fleet_task
+        expect(check(result, 'agent_platforms')).to include('status' => 'skip', 'detail' => a_string_matching(%r{Could not ask OpenVoxDB .* http://127\.0\.0\.1:18080 answered 403}))
+        expect(result.result['status']).to eq('warn')
+      end
+
+      it 'skips the check when OpenVoxDB has no facts' do
+        nodes([])
+        expect(check(fleet_task, 'agent_platforms')).to include('status' => 'skip', 'detail' => a_string_matching(/has the os fact of no node/))
+      end
+
+      it 'asks the next OpenVoxDB in server_urls when the first does not answer' do
+        write(pdb_conf, "[main]\nserver_urls = http://127.0.0.1:18079, http://127.0.0.1:18080/\n")
+        nodes([os_fact('a.example.com', 'CentOS', '7')])
+        expect(check(fleet_task, 'agent_platforms')).to include('status' => 'warn', 'items' => ['CentOS 7: 1 agent (a.example.com)'])
+      end
+
+      it 'skips the check when no OpenVoxDB answers' do
+        write(pdb_conf, "[main]\nserver_urls = http://127.0.0.1:18079\n")
+        expect(check(fleet_task, 'agent_platforms')).to include('status' => 'skip', 'detail' => a_string_matching(%r{Could not ask OpenVoxDB .* http://127\.0\.0\.1:18079: }))
+      end
+
+      it 'looks for puppetdb.conf where puppet says the configuration is' do
+        write('/srv/conf/puppetdb.conf', "[main]\nserver_urls = http://127.0.0.1:18080\n")
+        run_shell("rm -f #{pdb_conf}")
+        write('/usr/local/sbin/puppet', "#!/bin/bash\nprintf 'confdir = /srv/conf\\n'\n")
+        run_shell('chmod 0755 /usr/local/sbin/puppet')
+        nodes([os_fact('a.example.com', 'Rocky', '9')])
+        expect(check(fleet_task, 'agent_platforms')['status']).to eq('pass')
+        run_shell('rm -rf /usr/local/sbin/puppet /srv/conf')
+      end
+
+      context 'over TLS' do
+        before(:context) do
+          container_ruby(<<~'RB', 'SSL' => ssl)
+            require 'fileutils'
+            require 'openssl'
+            require 'socket'
+
+            ssl, certname = ENV['SSL'], Socket.gethostname
+            FileUtils.mkdir_p(["#{ssl}/certs", "#{ssl}/private_keys"])
+            issue = lambda do |subject, key, issuer, issuer_key, serial, ca|
+              cert = OpenSSL::X509::Certificate.new
+              cert.version, cert.serial = 2, serial
+              cert.subject    = OpenSSL::X509::Name.parse(subject)
+              cert.issuer     = issuer ? issuer.subject : cert.subject
+              cert.public_key = key
+              cert.not_before = Time.now - 3600
+              cert.not_after  = Time.now + 86_400
+              factory = OpenSSL::X509::ExtensionFactory.new
+              factory.subject_certificate = cert
+              factory.issuer_certificate  = issuer || cert
+              cert.add_extension(factory.create_extension('basicConstraints', ca ? 'CA:TRUE' : 'CA:FALSE', true))
+              cert.add_extension(factory.create_extension('subjectAltName', "DNS:#{certname}")) unless ca
+              cert.sign(issuer_key || key, OpenSSL::Digest.new('SHA256'))
+              cert
+            end
+            ca_key   = OpenSSL::PKey::RSA.new(2048)
+            ca       = issue.call('/CN=Puppet CA: fixture', ca_key, nil, nil, 1, true)
+            host_key = OpenSSL::PKey::RSA.new(2048)
+            host     = issue.call("/CN=#{certname}", host_key, ca, ca_key, 2, false)
+            other    = issue.call('/CN=Another CA', OpenSSL::PKey::RSA.new(2048), nil, nil, 1, true)
+            File.write("#{ssl}/certs/ca.pem", ca.to_pem)
+            File.write("#{ssl}/certs/other-ca.pem", other.to_pem)
+            File.write("#{ssl}/certs/#{certname}.pem", host.to_pem)
+            File.write("#{ssl}/private_keys/#{certname}.pem", host_key.to_pem)
+          RB
+          start_pdb(18_081, tls: true)
+          @hostname = container_ruby("require 'socket'\nprint Socket.gethostname")
+        end
+
+        before { write(pdb_conf, "[main]\nserver_urls = https://#{@hostname}:18081\n") }
+
+        it "asks with the host's certificate, and trusts the CA the host trusts" do
+          nodes([os_fact('a.example.com', 'CentOS', '7'), os_fact('b.example.com', 'Rocky', '9')])
+          expect(check(fleet_task, 'agent_platforms')).to include('status' => 'warn', 'items' => ['CentOS 7: 1 agent (a.example.com)'])
+          expect(run_shell("cat #{pdb_dir}/peer")['stdout']).to eq("/CN=#{@hostname}")
+        end
+
+        it 'skips the check when the certificate of OpenVoxDB is not from that CA' do
+          run_shell("cd #{ssl}/certs && mv ca.pem right-ca.pem && cp other-ca.pem ca.pem")
+          result = fleet_task
+          run_shell("cd #{ssl}/certs && mv right-ca.pem ca.pem")
+          expect(check(result, 'agent_platforms')).to include('status' => 'skip', 'detail' => a_string_matching(/Could not ask OpenVoxDB .*certificate verify failed/))
+        end
+
+        it 'skips the check when the host has no certificate to ask with' do
+          run_shell("mv #{ssl}/private_keys #{ssl}/private_keys.away")
+          result = fleet_task
+          run_shell("mv #{ssl}/private_keys.away #{ssl}/private_keys")
+          expect(check(result, 'agent_platforms')).to include('status' => 'skip', 'detail' => a_string_matching(/Could not ask OpenVoxDB /))
+        end
+      end
+    end
+
+    context 'on a node that is an agent only' do
+      define_method(:agent_task) { |params = {}| task({ 'scope' => 'agent' }.merge(params)) }
+
+      # An agent on the latest 8.x that names its server.
+      define_method(:clean_agent) do |version: '8.26.1-1', package: 'openvox-agent', settings: "server = ovox.example.com\n"|
+        reset
+        package(package, version, files: ["#{agent_gems}/puppet-8.26.1.gemspec"])
+        write(conf, "[main]\ncertname = agent01.example.com\n#{settings}")
+        write("#{agent_gems}/puppet-8.26.1.gemspec", "# packaged\n")
+      end
+
+      # debian:12, rocky and the two Ubuntu releases of the matrix all have
+      # OpenVox 9 agent packages.
+      context 'with nothing to review' do
+        before(:context) { clean_agent }
+
+        let(:result) { agent_task }
+
+        it 'reports the agent package, and checks an upgrade to the next major' do
+          expect(result.exit_code).to eq(0)
+          expect(result.result).to include('status' => 'pass', 'package' => 'openvox-agent', 'installed_version' => '8.26.1-1', 'ovox_major' => 9)
+        end
+
+        it 'makes the four checks of an agent, and none of a server' do
+          expect(result.result['checks'].map { |c| c['check'] }).to eq(%w[agent_packages server_setting removed_settings agent_gems])
+          expect(result.result['checks'].map { |c| c['status'] }.uniq).to eq(['pass'])
+        end
+
+        it 'says agent packages are built for the platform' do
+          expect(check(result, 'agent_packages')).to include('detail' => a_string_matching(/\AOpenVox 9 agent packages are built for /), 'guide' => "#{guide}#before-you-upgrade")
+        end
+
+        it 'says what names the server' do
+          expect(check(result, 'server_setting')).to include(
+            'detail' => "server = ovox.example.com is set in [main] of #{conf}.",
+            'guide' => "#{guide}#agents-no-longer-default-to-a-server-named-puppet"
+          )
+        end
+      end
+
+      it 'reports not_installed on a host without the agent package' do
+        reset
+        package('openvox-server', '8.13.0-1')
+        expect(agent_task.result).to include('status' => 'not_installed', 'package' => nil, 'checks' => [])
+      end
+
+      it 'checks the agent of a host that is a server too' do
+        clean_agent
+        package('openvox-server', '8.13.0-1')
+        expect(agent_task.result).to include('package' => 'openvox-agent', 'installed_version' => '8.26.1-1')
+      end
+
+      context 'how the agent finds its server' do
+        it 'fails an agent that nothing tells which server to contact' do
+          clean_agent(settings: "ca_server = ca.example.com\n\n[server]\nserver = not-for-the-agent.example.com\n")
+          result = agent_task
+          expect(check(result, 'server_setting')).to include(
+            'status' => 'fail',
+            'detail' => a_string_matching(/sets neither server nor server_list, .* a host named puppet\. OpenVox 9 has no default, and the agent fails\..*puppet config set server <NAME> --section main/)
+          )
+          expect(result.result['status']).to eq('fail')
+        end
+
+        it 'does not take an empty server for one' do
+          clean_agent(settings: "server =\n")
+          expect(check(agent_task, 'server_setting')['status']).to eq('fail')
+          clean_agent(settings: "server = \"\"\n")
+          expect(check(agent_task, 'server_setting')['status']).to eq('fail')
+        end
+
+        it 'reads a value in quotes as Puppet does, without them' do
+          clean_agent(settings: "use_srv_records = \"true\"\n")
+          expect(check(agent_task, 'server_setting')).to include('status' => 'pass', 'detail' => a_string_matching(/DNS SRV records/))
+          clean_agent(settings: "use_srv_records = 'false'\n")
+          expect(check(agent_task, 'server_setting')['status']).to eq('fail')
+          clean_agent(settings: "server = 'ovox.example.com'\n")
+          expect(check(agent_task, 'server_setting')['detail']).to eq("server = ovox.example.com is set in [main] of #{conf}.")
+        end
+
+        it 'passes with server_list' do
+          clean_agent(settings: "server_list = a.example.com:8140,b.example.com:8140\n")
+          expect(check(agent_task, 'server_setting')).to include('status' => 'pass', 'detail' => "server_list = a.example.com:8140,b.example.com:8140 is set in [main] of #{conf}.")
+        end
+
+        it 'passes with SRV records in use, and not with use_srv_records = false' do
+          clean_agent(settings: "use_srv_records = true\nsrv_domain = example.com\n")
+          expect(check(agent_task, 'server_setting')).to include('status' => 'pass', 'detail' => a_string_matching(/DNS SRV records/))
+          clean_agent(settings: "use_srv_records = false\n")
+          expect(check(agent_task, 'server_setting')['status']).to eq('fail')
+        end
+
+        it 'reads [agent] before [main]' do
+          clean_agent(settings: "server = main.example.com\n\n[agent]\nserver = agent.example.com\n")
+          expect(check(agent_task, 'server_setting')['detail']).to eq("server = agent.example.com is set in [agent] of #{conf}.")
+        end
+
+        it 'skips the check, and the one of the removed settings, without a puppet.conf' do
+          clean_agent
+          run_shell("rm -f #{conf}")
+          result = agent_task
+          expect(check(result, 'server_setting')).to include('status' => 'skip', 'detail' => "Could not read #{conf}.")
+          expect(check(result, 'removed_settings')['status']).to eq('skip')
+          expect(result.result['status']).to eq('warn')
+        end
+      end
+
+      it 'finds the removed settings and the added gems of an agent, as on a server' do
+        clean_agent(settings: "server = ovox.example.com\npluginsync = true\n")
+        write("#{agent_gems}/hiera-eyaml-4.2.0.gemspec", "# added\n")
+        result = agent_task
+        expect(check(result, 'removed_settings')).to include('status' => 'warn', 'items' => ['pluginsync in [main], line 4'])
+        expect(check(result, 'agent_gems')).to include('status' => 'warn', 'items' => ['hiera-eyaml-4.2.0'])
+        expect(result.result['status']).to eq('warn')
+      end
+
+      it 'has nothing to check on an agent already on the target' do
+        clean_agent(version: '9.1.0-1')
+        result = agent_task('ovox_major' => 9)
+        expect(result.result).to include('status' => 'pass', 'package' => 'openvox-agent')
+        expect(result.result['checks'].map { |c| c['check'] }).to eq(['installed_version'])
+      end
+
+      it 'fails, with one check, on an agent two majors behind' do
+        clean_agent(version: '7.34.0-1', package: 'puppet-agent')
+        result = agent_task('ovox_major' => 9)
+        expect(result.result).to include('status' => 'fail', 'package' => 'puppet-agent')
+        expect(result.result['checks']).to match(
+          [a_hash_including('check' => 'installed_version', 'status' => 'fail', 'detail' => a_string_matching(/these checks are for an agent on 8\. Upgrade to the latest 8\.x first/))]
+        )
       end
     end
 

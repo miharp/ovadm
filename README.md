@@ -27,7 +27,7 @@ ovadm is an [OpenBolt](https://github.com/OpenVoxProject/openbolt) module for de
 | ---- | ----------- |
 | `ovadm::install` | Install OpenVox Server (Standard or Large topology) |
 | `ovadm::upgrade` | Upgrade an existing deployment in-place |
-| `ovadm::upgrade_check` | Report what a major upgrade will need, without changing anything: the settings, files and gems on the server, and the code in its environments, that the upgrade guide tells you to review |
+| `ovadm::upgrade_check` | Report what a major upgrade will need, without changing anything: the settings, files and gems on the server, the code in its environments and the platforms of its agents, that the upgrade guide tells you to review |
 | `ovadm::status` | Report health and topology: prechecks, service state, installed version, compilers, where OpenVoxDB and PostgreSQL are, when the CA and the server certificate expire, and whether each host's CRL is the CA's |
 | `ovadm::add_compiler` | Add a compiler node to an existing deployment |
 | `ovadm::add_agent` | Install and enroll agent nodes from the workstation |

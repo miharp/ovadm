@@ -33,6 +33,32 @@ The code in the server's environments is scanned as well: every manifest and
 every Ruby file of every module. The compilers serve a copy of that code, so
 it is read on the server only. `skip_code_scan=true` leaves the scan out.
 
+### The agents
+
+Where the server sends data to OpenVoxDB, the plan asks OpenVoxDB for the
+operating system of every node and lists those on a platform with no packages
+for the new major. It asks as the server does: the URL is `server_urls` in
+`puppetdb.conf`, or `https://puppetdb:8081` where none is set, and the
+certificate is the server's own.
+
+A server sends data to OpenVoxDB when it has a `puppetdb.conf`, when
+`reports` or `storeconfigs_backend` in `puppet.conf` names `puppetdb`, or when
+`routes.yaml` gives the server a `puppetdb` terminus. A server with none of
+these gets a line that says so, for information.
+
+To look at agents themselves, name them:
+
+```bash
+bolt plan run ovadm::upgrade_check \
+  server_host=ovox-server.example.com \
+  agent_hosts='["web01.example.com","web02.example.com"]'
+```
+
+Each gets a report of its own. These are Linux nodes that Bolt can reach; one
+it cannot reach is reported and the plan carries on. A server or compiler
+runs an agent too, so name it in `agent_hosts` as well to have its agent
+checked.
+
 ## Reading the report
 
 ```text
@@ -59,7 +85,19 @@ ovadm 0.16.1
       modules/stdlib/lib/puppet/parser/functions/base64.rb:38: requires base64, which no longer comes with the agent (production)
       See https://docs.openvoxproject.org/openvox/9.x/upgrade_major.html#review-ruby-code-for-ruby-40
   i fact_code: None of the known patterns in 169 Ruby files. That is not a test: the scan knows a few patterns for what the OpenFact in OpenVox 9 treats differently. Run the modules' unit tests.
-  4 to review, 7 passed, 1 for information
+  ! agent_platforms: 4 agents of the 8 in OpenVoxDB are on a platform with no OpenVox 9 packages. Each needs a new platform before its agent can be upgraded.
+      Amazon 2: 1 agent (aws01.example.com)
+      CentOS 7: 2 agents (web01.example.com, web02.example.com)
+      Debian 11: 1 agent (db01.example.com)
+      See https://docs.openvoxproject.org/openvox/9.x/upgrade_major.html#before-you-upgrade
+  5 to review, 7 passed, 1 for information
+=== app01.example.com: openvox-agent 8.34.0-1+ubuntu24.04 to OpenVox 9 ===
+  ✓ agent_packages: OpenVox 9 agent packages are built for Ubuntu 24.04.5 LTS.
+  ✗ server_setting: /etc/puppetlabs/puppet/puppet.conf sets neither server nor server_list, and SRV records are not in use, so this agent contacts the OpenVox 8 default, a host named puppet. OpenVox 9 has no default, and the agent fails. Set it before the upgrade: puppet config set server <NAME> --section main
+      See https://docs.openvoxproject.org/openvox/9.x/upgrade_major.html#agents-no-longer-default-to-a-server-named-puppet
+  ✓ removed_settings: /etc/puppetlabs/puppet/puppet.conf sets nothing that OpenVox 9 removes.
+  ✓ agent_gems: No gems added to the agent's Ruby.
+  1 failed, 3 passed
 ```
 
 | Mark | Meaning |
@@ -68,14 +106,15 @@ ovadm 0.16.1
 | `!` | Something to review or change. What was found is listed below it, with the section of the guide that explains it. |
 | `✗` | The upgrade cannot go ahead as things are. |
 | `-` | The check could not be made, and the line says why. |
-| `i` | For information. A scan of the Ruby code found none of its patterns, which is not a pass. |
+| `i` | For information, and not a result. A scan of the Ruby code found none of its patterns, which is not a pass, or the server has no OpenVoxDB to ask about its agents. |
 
 A failed check does not fail the plan: it returns the same results it prints,
-for a script to read, under `upgrade_check` for each node's own checks and
-`code_check` for the code. Each result has a `status`, which is the worst of
-its checks (a skipped check counts as a warning, and information does not
-count), and each check has a `status`, a `detail`, the `items` found and a
-`guide` link.
+for a script to read, under `upgrade_check` for each server's own checks,
+`code_check` for the code, `fleet_check` for the agents in OpenVoxDB and
+`agent_check` for each of `agent_hosts`. Each result has a `status`, which
+is the worst of its checks (a skipped check counts as a warning, and
+information does not count), and each check has a `status`, a `detail`, the
+`items` found and a `guide` link.
 
 ## What it checks
 
@@ -127,13 +166,34 @@ The two Ruby checks are a search for patterns, not a test:
   finds nothing is reported as information (`i`), not as passed. Run the
   modules' unit tests on the new Ruby to know.
 
+Of the agents, from OpenVoxDB, asked on the server:
+
+| Check | What it reads | Result |
+| --- | --- | --- |
+| `agent_platforms` | The `os` fact of every active node in OpenVoxDB | Lists the agents on a platform with no packages for the new major, by platform, with the names of the first three. For 9: Enterprise Linux 7, Amazon Linux 2, Fedora 42, Debian 11 and Ubuntu 25.04. Skipped when OpenVoxDB does not answer, and for information only when the server sends nothing to OpenVoxDB. |
+
+It goes by the facts each node last sent, and a node that OpenVoxDB has
+expired or deactivated is not in the list.
+
+On each node of `agent_hosts`:
+
+| Check | What it reads | Result |
+| --- | --- | --- |
+| `agent_packages` | `/etc/os-release` | Fails on a platform with no agent packages for the new major. Warns on a platform ovadm does not know. |
+| `server_setting` | `[main]` and `[agent]` of `puppet.conf` | Fails when neither `server` nor `server_list` is set and `use_srv_records` is not `true`. Such an agent contacts the host named `puppet`, a default that 9 removes, and its runs fail after the upgrade. |
+| `removed_settings` | `puppet.conf` | As on a server. |
+| `agent_gems` | Gem specifications that the agent package does not own | As on a server. |
+
+`server_setting` reads the file. It does not see a server named on the
+command line, such as `puppet agent --server` in a cron job or a unit file.
+
 ## What it does not check
 
 A report with no warnings is not a promise that the upgrade is safe. The plan
-reads the server; the guide lists more. In particular it does not look at
-your agents: those on platforms with no packages for the new major, and
-those that relied on the default server name `puppet`, which 9 removes.
-That is planned ([#130](https://github.com/miharp/ovadm/issues/130)).
+reads the nodes it is given; the guide lists more. Agents that are not in
+`agent_hosts` are checked for their platform only, and `agent_hosts` takes
+Linux nodes. A script that names a removed setting, such as
+`puppet agent --configprint`, is not found either.
 
 The [upgrade guide](https://docs.openvoxproject.org/openvox/9.x/upgrade_major.html)
 is the list to work through, and [Upgrading](upgrade.md) describes what
