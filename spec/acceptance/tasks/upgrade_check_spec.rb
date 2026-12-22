@@ -308,13 +308,49 @@ RSpec.describe 'ovadm::upgrade_check task' do
         expect(check(task, 'report_storage')).to include('status' => 'pass', 'detail' => a_string_matching(/reports = store,puppetdb is set/))
       end
 
-      it 'looks where puppet says the reports and the configuration are' do
-        write('/srv/puppet.conf', "[main]\ncertname = ovox.example.com\n")
-        run_shell('mkdir -p /srv/reports/web1.example.com')
-        write('/usr/local/sbin/puppet', "#!/bin/bash\nprintf 'config = /srv/puppet.conf\\nreportdir = /srv/reports\\n'\n")
+      it 'looks where puppet says the configuration is' do
+        write('/srv/puppet.conf', "[main]\ncertname = ovox.example.com\nreports = http\n")
+        write('/usr/local/sbin/puppet', "#!/bin/bash\nprintf 'config = /srv/puppet.conf\\n'\n")
         run_shell('chmod 0755 /usr/local/sbin/puppet')
-        expect(check(task, 'report_storage')).to include('status' => 'warn', 'detail' => a_string_matching(%r{/srv/reports has reports from 1 node in}))
-        run_shell('rm -rf /usr/local/sbin/puppet /srv/puppet.conf /srv/reports')
+        expect(check(task, 'report_storage')).to include('status' => 'pass', 'detail' => 'reports = http is set in /srv/puppet.conf and keeps its value.')
+        run_shell('rm -rf /usr/local/sbin/puppet /srv/puppet.conf')
+      end
+
+      # `puppet config print reportdir` gives the agent's directory, under
+      # the agent's vardir, and the server writes none of its reports there.
+      it "looks in the server's report directory, not in the one puppet prints" do
+        write(conf, "[main]\ncertname = ovox.example.com\n")
+        write('/usr/local/sbin/puppet', "#!/bin/bash\nprintf 'reportdir = /opt/puppetlabs/puppet/cache/reports\\n'\n")
+        run_shell("chmod 0755 /usr/local/sbin/puppet && rm -rf #{reportdir} && mkdir -p #{reportdir}/web1.example.com")
+        expect(check(task, 'report_storage')).to include('status' => 'warn', 'detail' => a_string_matching(/\Areports is not set, and #{reportdir} has reports from 1 node in/))
+        run_shell("rm -rf /usr/local/sbin/puppet #{reportdir}")
+      end
+
+      context 'with the report directory somewhere else' do
+        server_conf = '/etc/puppetlabs/puppetserver/conf.d/puppetserver.conf'
+
+        before do
+          write(conf, "[main]\ncertname = ovox.example.com\n")
+          run_shell("rm -rf #{reportdir} /srv/data /srv/reports && mkdir -p #{reportdir}/packaged.example.com")
+        end
+
+        after(:context) { run_shell("rm -rf #{server_conf} /srv/data /srv/reports #{reportdir}") }
+
+        it 'goes by server-var-dir in puppetserver.conf, and not by a comment that names it' do
+          write(server_conf, "jruby-puppet: {\n    # server-var-dir: /srv/comment\n    server-var-dir: /srv/data\n}\n")
+          run_shell('mkdir -p /srv/data/reports/web1.example.com /srv/data/reports/web2.example.com')
+          expect(check(task, 'report_storage')).to include('status' => 'warn', 'detail' => a_string_matching(%r{/srv/data/reports has reports from 2 nodes in}))
+        end
+
+        it 'goes by reportdir where puppet.conf sets it, with $vardir filled in' do
+          write(server_conf, "jruby-puppet: {\n    server-var-dir: /srv/data\n}\n")
+          run_shell('mkdir -p /srv/reports/web1.example.com /srv/data/own/web1.example.com /srv/data/own/web2.example.com /srv/data/own/web3.example.com')
+          write(conf, "[main]\ncertname = ovox.example.com\nreportdir = /srv/main\n\n[server]\nreportdir = \"/srv/reports\"\n")
+          expect(check(task, 'report_storage')['detail']).to match(%r{/srv/reports has reports from 1 node in})
+          write(conf, "[main]\ncertname = ovox.example.com\nreportdir = $vardir/own\n")
+          expect(check(task, 'report_storage')['detail']).to match(%r{/srv/data/own has reports from 3 nodes in})
+          write(conf, "[main]\ncertname = ovox.example.com\n")
+        end
       end
     end
 
