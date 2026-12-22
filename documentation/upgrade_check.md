@@ -38,8 +38,13 @@ it is read on the server only. `skip_code_scan=true` leaves the scan out.
 Where the server sends data to OpenVoxDB, the plan asks OpenVoxDB for the
 operating system of every node and lists those on a platform with no packages
 for the new major. It asks as the server does: the URL is `server_urls` in
-`puppetdb.conf`, and the certificate is the server's own. A server with no
-`puppetdb.conf` gets a line that says so, for information.
+`puppetdb.conf`, or `https://puppetdb:8081` where none is set, and the
+certificate is the server's own.
+
+A server sends data to OpenVoxDB when it has a `puppetdb.conf`, when
+`reports` or `storeconfigs_backend` in `puppet.conf` names `puppetdb`, or when
+`routes.yaml` gives the server a `puppetdb` terminus. A server with none of
+these gets a line that says so, for information.
 
 To look at agents themselves, name them:
 
@@ -165,7 +170,7 @@ Of the agents, from OpenVoxDB, asked on the server:
 
 | Check | What it reads | Result |
 | --- | --- | --- |
-| `agent_platforms` | The `os` fact of every active node in OpenVoxDB | Lists the agents on a platform with no packages for the new major, by platform, with the names of the first three. For 9: Enterprise Linux 7, Amazon Linux 2, Fedora 42, Debian 11 and Ubuntu 25.04. Skipped when OpenVoxDB does not answer, and for information only when the server has no `puppetdb.conf`. |
+| `agent_platforms` | The `os` fact of every active node in OpenVoxDB | Lists the agents on a platform with no packages for the new major, by platform, with the names of the first three. For 9: Enterprise Linux 7, Amazon Linux 2, Fedora 42, Debian 11 and Ubuntu 25.04. Skipped when OpenVoxDB does not answer, and for information only when the server sends nothing to OpenVoxDB. |
 
 It goes by the facts each node last sent, and a node that OpenVoxDB has
 expired or deactivated is not in the list.

@@ -139,6 +139,13 @@ RSpec.describe 'ovadm::upgrade_check task' do
     end
   end
 
+  it 'writes its result and nothing else' do
+    write('/tmp/upgrade_check.sh', File.read(File.expand_path('../../../tasks/upgrade_check.sh', __dir__)))
+    output = run_shell('bash /tmp/upgrade_check.sh; rm -f /tmp/upgrade_check.sh')
+    expect(output['stderr']).to eq('')
+    expect(JSON.parse(output['stdout'])).to include('status')
+  end
+
   context 'with the agent Ruby' do
     before(:context) do
       link_agent_ruby
@@ -663,14 +670,66 @@ RSpec.describe 'ovadm::upgrade_check task' do
 
       after(:context) { stop_pdb }
 
-      it 'has nothing to say of the agents of a server that sends nothing to OpenVoxDB, and does not count that' do
-        run_shell("rm -f #{pdb_conf}")
-        result = fleet_task
-        expect(result.exit_code).to eq(0)
-        expect(result.result['checks']).to match(
-          [a_hash_including('check' => 'agent_platforms', 'status' => 'info', 'detail' => a_string_matching(/sends nothing to OpenVoxDB \(no server_urls in #{pdb_conf}\)/))]
-        )
-        expect(result.result['status']).to eq('pass')
+      context 'on a server with no puppetdb.conf' do
+        routes = '/etc/puppetlabs/puppet/routes.yaml'
+
+        before { run_shell("rm -f #{pdb_conf} #{routes}") }
+
+        after(:context) do
+          run_shell("rm -f #{routes}")
+          clean_server
+        end
+
+        it 'has nothing to say of the agents of a server that sends nothing to OpenVoxDB, and does not count that' do
+          write(conf, "[main]\ncertname = ovox.example.com\nstoreconfigs_backend = puppetdb\n\n[server]\nreports = store, http\n\n[agent]\nreports = puppetdb\n")
+          write(routes, "---\nagent:\n  facts:\n    terminus: puppetdb\nserver:\n  facts:\n    terminus: yaml\n")
+          result = fleet_task
+          expect(result.exit_code).to eq(0)
+          expect(result.result['checks']).to match(
+            [a_hash_including('check' => 'agent_platforms', 'status' => 'info',
+                              'detail' => a_string_matching(/sends nothing to OpenVoxDB \(no #{pdb_conf}, and no puppetdb terminus in #{conf} or #{routes}\)/))]
+          )
+          expect(result.result['status']).to eq('pass')
+        end
+
+        # The terminus goes to https://puppetdb:8081 when nothing names
+        # another, and no host of that name answers in the container.
+        {
+          'reports' => "[server]\nreports = \"store,puppetdb\"\n",
+          'storeconfigs' => "[master]\nstoreconfigs = true\nstoreconfigs_backend = puppetdb\n",
+        }.each do |setting, settings|
+          it "asks the default OpenVoxDB of a server that sends to it through #{setting}" do
+            write(conf, "[main]\ncertname = ovox.example.com\n\n#{settings}")
+            result = fleet_task
+            expect(check(result, 'agent_platforms')).to include(
+              'status' => 'skip',
+              'detail' => a_string_matching(%r{Could not ask OpenVoxDB .* https://puppetdb:8081: .* is where the server sends by default: #{pdb_conf} names no server_urls\.})
+            )
+            expect(result.result['status']).to eq('warn')
+          end
+        end
+
+        it 'asks the default OpenVoxDB of a server that sends to it through routes.yaml' do
+          write(conf, "[main]\ncertname = ovox.example.com\n")
+          write(routes, "---\nserver:\n  facts:\n    terminus: puppetdb\n    cache: yaml\n")
+          expect(check(fleet_task, 'agent_platforms')).to include('status' => 'skip', 'detail' => a_string_matching(%r{https://puppetdb:8081: }))
+        end
+
+        it 'looks for routes.yaml where puppet says it is' do
+          write(conf, "[main]\ncertname = ovox.example.com\n")
+          write('/srv/conf/routes.yaml', "---\nmaster:\n  catalog:\n    cache: puppetdb\n")
+          write('/usr/local/sbin/puppet', "#!/bin/bash\nprintf 'route_file = /srv/conf/routes.yaml\\n'\n")
+          run_shell('chmod 0755 /usr/local/sbin/puppet')
+          expect(check(fleet_task, 'agent_platforms')).to include('status' => 'skip', 'detail' => a_string_matching(%r{https://puppetdb:8081: }))
+          run_shell('rm -rf /usr/local/sbin/puppet /srv/conf')
+        end
+      end
+
+      it 'asks the default OpenVoxDB when puppetdb.conf names no server_urls' do
+        write(conf, "[main]\ncertname = ovox.example.com\n")
+        write(pdb_conf, "[main]\nsoft_write_failure = true\n")
+        expect(check(fleet_task, 'agent_platforms')).to include('status' => 'skip', 'detail' => a_string_matching(%r{https://puppetdb:8081: .* by default}))
+        clean_server
       end
 
       it 'lists the agents on a platform the major has no packages for, by platform' do
@@ -891,6 +950,17 @@ RSpec.describe 'ovadm::upgrade_check task' do
         it 'does not take an empty server for one' do
           clean_agent(settings: "server =\n")
           expect(check(agent_task, 'server_setting')['status']).to eq('fail')
+          clean_agent(settings: "server = \"\"\n")
+          expect(check(agent_task, 'server_setting')['status']).to eq('fail')
+        end
+
+        it 'reads a value in quotes as Puppet does, without them' do
+          clean_agent(settings: "use_srv_records = \"true\"\n")
+          expect(check(agent_task, 'server_setting')).to include('status' => 'pass', 'detail' => a_string_matching(/DNS SRV records/))
+          clean_agent(settings: "use_srv_records = 'false'\n")
+          expect(check(agent_task, 'server_setting')['status']).to eq('fail')
+          clean_agent(settings: "server = 'ovox.example.com'\n")
+          expect(check(agent_task, 'server_setting')['detail']).to eq("server = ovox.example.com is set in [main] of #{conf}.")
         end
 
         it 'passes with server_list' do

@@ -4,7 +4,6 @@
 # at before moving to the next major version. Read-only. Nothing is installed,
 # written or restarted; the package manager is asked what it knows, the files
 # are read where they are, and OpenVoxDB is asked for a fact.
-A
 #
 # The checks are data, keyed by the major version the server moves to (see
 # UPGRADES below), so a later major adds an entry there.
@@ -23,7 +22,7 @@ fi
 
 settings=''
 if command -v puppet >/dev/null 2>&1; then
-  settings=$(puppet config print config reportdir codedir environmentpath basemodulepath default_manifest disable_per_environment_manifest confdir certname hostcert hostprivkey localcacert --section server 2>/dev/null || true)
+  settings=$(puppet config print config reportdir codedir environmentpath basemodulepath default_manifest disable_per_environment_manifest confdir route_file certname hostcert hostprivkey localcacert --section server 2>/dev/null || true)
 fi
 
 PUPPET_SETTINGS="$settings" OVOX_MAJOR="${PT_ovox_major:-}" SCOPE="${PT_scope:-all}" "$RUBY" <<'RUBY'
@@ -82,6 +81,10 @@ REPORT_DAYS  = 7
 MAX_MESSAGES = 20
 MAX_ITEMS    = 100
 PDB_TIMEOUT  = 60
+
+# Where the OpenVoxDB terminus sends data when puppetdb.conf names no
+# server_urls, or is not there.
+PDB_DEFAULT_URL = 'https://puppetdb:8081'
 
 def run(*cmd)
   out, _err, status = Open3.capture3(*cmd)
@@ -253,6 +256,29 @@ def puppet_conf(path)
       memo << [section, match[1], match[2], index + 1]
     end
   end
+end
+
+# A value of puppet.conf as Puppet takes it: without the quotes around it.
+def unquote(value)
+  value.to_s.gsub(/^["']|["']$/, '').strip
+end
+
+# Whether routes.yaml gives the server a puppetdb terminus or cache.
+def puppetdb_route?(path)
+  require 'yaml'
+  routes = YAML.safe_load(File.read(path))
+  return false unless routes.is_a?(Hash)
+
+  named = lambda do |node|
+    case node
+    when Hash then node.values.any? { |value| named.call(value) }
+    when Array then node.any? { |value| named.call(value) }
+    else node.to_s == 'puppetdb'
+    end
+  end
+  named.call(routes.values_at('server', 'master'))
+rescue StandardError
+  false
 end
 
 def plural(count, noun)
@@ -724,15 +750,30 @@ end
 
 # The agents OpenVoxDB knows of, by platform. Optional: a server that sends
 # nothing to OpenVoxDB has no list of its agents, and that is not a finding.
+# A server sends to OpenVoxDB when it has a puppetdb.conf, or when
+# puppet.conf or routes.yaml names the puppetdb terminus; with no
+# server_urls, the terminus goes to its default.
 if %w[all fleet].include?(scope)
   anchor = 'before-you-upgrade'
   confdir  = settings['confdir'] || File.dirname(conf_path)
   pdb_conf = File.join(confdir, 'puppetdb.conf')
-  urls = (puppet_conf(pdb_conf) || []).select { |section, setting, _, _| section == 'main' && setting == 'server_urls' }
-                                      .flat_map { |_, _, value, _| value.split(',') }.map(&:strip).reject(&:empty?)
-  if urls.empty?
+  routes   = settings['route_file'] || File.join(confdir, 'routes.yaml')
+  pdb_settings = puppet_conf(pdb_conf)
+  urls = (pdb_settings || []).select { |section, setting, _, _| section == 'main' && setting == 'server_urls' }
+                             .flat_map { |_, _, value, _| value.split(',') }.map(&:strip).reject(&:empty?)
+  of_server = lambda do |name|
+    found = %w[server master main].filter_map { |section| (conf || []).reverse.find { |in_section, key, _, _| in_section == section && key == name } }.first
+    found ? unquote(found[2]) : ''
+  end
+  in_use = !pdb_settings.nil? ||
+           of_server.call('reports').split(',').map(&:strip).include?('puppetdb') ||
+           (of_server.call('storeconfigs').casecmp?('true') && of_server.call('storeconfigs_backend') == 'puppetdb') ||
+           puppetdb_route?(routes)
+  by_default = urls.empty? ? " #{PDB_DEFAULT_URL} is where the server sends by default: #{pdb_conf} names no server_urls." : ''
+  urls = [PDB_DEFAULT_URL] if urls.empty?
+  if !in_use
     add.call('agent_platforms', 'info',
-             "The server sends nothing to OpenVoxDB (no server_urls in #{pdb_conf}), so there is no list of agents to check the platforms of.",
+             "The server sends nothing to OpenVoxDB (no #{pdb_conf}, and no puppetdb terminus in #{conf_path} or #{routes}), so there is no list of agents to check the platforms of.",
              anchor: anchor)
   else
     certname = settings['certname'] || Socket.gethostname.downcase
@@ -745,7 +786,7 @@ if %w[all fleet].include?(scope)
     facts = begin
       os_facts(urls, tls)
     rescue StandardError => e
-      add.call('agent_platforms', 'skip', "Could not ask OpenVoxDB for the agents' platforms. #{e.message}", anchor: anchor)
+      add.call('agent_platforms', 'skip', "Could not ask OpenVoxDB for the agents' platforms. #{e.message}.#{by_default}", anchor: anchor)
       nil
     end
 
@@ -788,8 +829,11 @@ if on_agent
   # What tells the agent which server to contact. [agent] wins over [main].
   if data[:server_default_removed]
     anchor = 'agents-no-longer-default-to-a-server-named-puppet'
+    # As Puppet reads them: `server = ""` names no server, and
+    # `use_srv_records = "true"` is true.
     setting = lambda do |name|
-      %w[agent main].filter_map { |section| (conf || []).reverse.find { |in_section, key, value, _| in_section == section && key == name && !value.empty? } }.first
+      found = %w[agent main].filter_map { |section| (conf || []).reverse.find { |in_section, key, value, _| in_section == section && key == name && !unquote(value).empty? } }.first
+      found && [found[0], found[1], unquote(found[2]), found[3]]
     end
     named = setting.call('server') || setting.call('server_list')
     srv   = setting.call('use_srv_records')
