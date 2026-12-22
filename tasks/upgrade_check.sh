@@ -22,7 +22,7 @@ fi
 
 settings=''
 if command -v puppet >/dev/null 2>&1; then
-  settings=$(puppet config print config reportdir codedir environmentpath basemodulepath default_manifest disable_per_environment_manifest confdir route_file certname hostcert hostprivkey localcacert --section server 2>/dev/null || true)
+  settings=$(puppet config print config codedir environmentpath basemodulepath default_manifest disable_per_environment_manifest confdir route_file certname hostcert hostprivkey localcacert --section server 2>/dev/null || true)
 fi
 
 PUPPET_SETTINGS="$settings" OVOX_MAJOR="${PT_ovox_major:-}" SCOPE="${PT_scope:-all}" "$RUBY" <<'RUBY'
@@ -75,6 +75,8 @@ UPGRADES = {
 PACKAGES     = %w[openvox-agent openvox-server openvoxdb openvoxdb-termini].freeze
 AUTH_CONF    = '/etc/puppetlabs/puppetserver/conf.d/auth.conf'
 SERVER_LOG   = '/var/log/puppetlabs/puppetserver/puppetserver.log'
+SERVER_CONFS = '/etc/puppetlabs/puppetserver/conf.d/*.conf'
+SERVER_VAR   = '/opt/puppetlabs/server/data/puppetserver'
 AGENT_GEMS   = '/opt/puppetlabs/puppet/lib/ruby/gems/*/specifications/*.gemspec'
 SERVER_GEMS  = '/opt/puppetlabs/server/data/puppetserver/jruby-gems/specifications/*.gemspec'
 REPORT_DAYS  = 7
@@ -281,6 +283,19 @@ rescue StandardError
   false
 end
 
+# Where the server stores reports. `puppet config print reportdir` cannot
+# be asked: it answers with the agent's directory, since the server's
+# vardir is server-var-dir in puppetserver.conf and not a Puppet setting.
+# So it is reportdir where puppet.conf sets it, or reports under that
+# vardir.
+def server_reportdir(conf)
+  vardir = Dir.glob(SERVER_CONFS).sort.flat_map { |file| read_lines(file) || [] }
+              .reject { |line| line.match?(%r{\A\s*(?:#|//)}) }
+              .filter_map { |line| line[/\b(?:server|master)-var-dir\s*[:=]\s*"?([^"\s,}#]+)/, 1] }.last || SERVER_VAR
+  set = %w[server master main].filter_map { |section| (conf || []).reverse.find { |in_section, key, _, _| in_section == section && key == 'reportdir' } }.first
+  set ? unquote(set[2]).gsub('$vardir', vardir) : File.join(vardir, 'reports')
+end
+
 def plural(count, noun)
   "#{count} #{noun}#{'s' unless count == 1}"
 end
@@ -374,7 +389,6 @@ settings = ENV.fetch('PUPPET_SETTINGS', '').lines.each_with_object({}) do |line,
   memo[key.strip] = value.strip unless value.nil? || value.strip.empty?
 end
 conf_path = settings['config'] || '/etc/puppetlabs/puppet/puppet.conf'
-reportdir = settings['reportdir'] || '/opt/puppetlabs/server/data/puppetserver/reports'
 # Where the code is, as puppet says or as packaged.
 code_paths = {
   'codedir' => '/etc/puppetlabs/code',
@@ -584,6 +598,7 @@ if %w[all host].include?(scope)
     elsif set.any?
       add.call('report_storage', 'pass', "reports = #{set.last[2]} is set in #{conf_path} and keeps its value.", anchor: anchor)
     else
+      reportdir = server_reportdir(conf)
       cutoff = Time.now - (REPORT_DAYS * 86_400)
       recent = Dir.glob(File.join(reportdir, '*')).select { |dir| File.directory?(dir) && File.mtime(dir) > cutoff }
       if recent.any?
