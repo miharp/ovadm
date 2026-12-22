@@ -45,6 +45,9 @@ Notable changes to ovadm are recorded here. The format follows
   `ovadm::add_compiler` and `ovadm::upgrade` now stop there, before
   anything is changed, where they used to fail at the package manager
   (#130).
+- `ovadm::upgrade` runs the precheck on the compilers as well as on the
+  server. It used to check the server only, so a compiler that could not
+  be upgraded was found after the server had been (#130).
 - `ovadm::upgrade` prints a line that names `ovadm::upgrade_check` on an
   upgrade to a new major version that the check plan covers. It does not
   run it (#130).

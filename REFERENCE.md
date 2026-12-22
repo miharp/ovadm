@@ -1544,11 +1544,11 @@ Upgrades within a major version, to a new major version (8 to 9), and from
 Puppet Server to OpenVox (7 to 8). The server is upgraded first, then the
 compilers: all at once, or one at a time with `rolling`.
 
-The plan and its precheck see to the packages and to what the host needs
-to run them. A new major version also changes what your settings, code and
-agents may rely on, and `ovadm::upgrade_check` reports that, read-only.
-This plan does not run it; on an upgrade to 9 it prints a line that names
-it.
+The plan and its precheck see to the packages and to what the server and
+each compiler need to run them. A new major version also changes what your
+settings, code and agents may rely on, and `ovadm::upgrade_check` reports
+that, read-only. This plan does not run it; on an upgrade to 9 it prints a
+line that names it.
 
 The Puppet agent on the server and on every compiler named is disabled for
 the whole upgrade (`puppet agent --disable`, after waiting for a run under

@@ -197,7 +197,7 @@ Upgrade one major version at a time. A Puppet Server 7 host goes straight to Ope
 
 Before an upgrade to OpenVox 9, run [`ovadm::upgrade_check`](upgrade_check.md). It reports what the new major version needs of your settings, code and agents, and changes nothing, so it can run weeks ahead. `ovadm::upgrade` prints a line that names it and does not run it.
 
-The precheck stops the plan, before anything is changed, on a platform that the new major version has no OpenVox Server packages for, such as Debian 12 for 9.
+The precheck runs on the server and on every compiler in `compiler_hosts`. It stops the plan, before anything is changed, when one of them is on a platform that the new major version has no OpenVox Server packages for, such as Debian 12 for 9.
 
 For each node on an older major version, or still running Puppet Server, the plan does what the upstream upgrade guides describe by hand:
 

@@ -66,6 +66,37 @@ describe 'ovadm::upgrade' do
   end
 
   context 'Large topology (with compiler_hosts)' do
+    it 'prechecks the compilers with the server' do
+      allow_plan('ovadm::backup').always_return(backup_result)
+      expect_plan('ovadm::subplans::precheck')
+        .with_params('server_host' => [server, compiler], 'upgrade' => true, 'ovox_major' => 9)
+        .be_called_times(1)
+      allow_plan('ovadm::subplans::upgrade_server')
+      allow_plan('ovadm::subplans::upgrade_compilers')
+
+      result = run_plan('ovadm::upgrade', { 'server_host' => server, 'compiler_hosts' => compiler, 'ovox_server_version' => '9.0.0' })
+      expect(result).to be_ok
+    end
+
+    # The precheck subplan runs for real here: a stubbed plan that fails
+    # does not stop the plan that called it.
+    it 'changes nothing when a compiler fails the precheck' do
+      execute_any_plan
+      passed = { 'status' => 'pass', 'checks' => [{ 'check' => 'server_packages', 'status' => 'pass', 'detail' => 'ok' }] }
+      failed = { 'status' => 'fail', 'checks' => [{ 'check' => 'server_packages', 'status' => 'fail', 'detail' => 'No OpenVox Server 9 packages are built for Debian GNU/Linux 12 (bookworm)' }] }
+      expect_task('ovadm::precheck')
+        .with_params('upgrade' => true, 'ovox_major' => 9)
+        .return_for_targets(server => passed, compiler => failed)
+      expect_task('ovadm::agent_disable').not_be_called
+      expect_plan('ovadm::backup').not_be_called
+      expect_plan('ovadm::subplans::upgrade_server').not_be_called
+      expect_plan('ovadm::subplans::upgrade_compilers').not_be_called
+
+      result = run_plan('ovadm::upgrade', { 'server_host' => server, 'compiler_hosts' => compiler, 'ovox_server_version' => '9.0.0' })
+      expect(result).not_to be_ok
+      expect(result.value.message).to eq("Precheck failed on #{compiler}: server_packages: No OpenVox Server 9 packages are built for Debian GNU/Linux 12 (bookworm)")
+    end
+
     it 'also runs upgrade_compilers' do
       allow_plan('ovadm::backup').always_return(backup_result)
       expect_plan('ovadm::subplans::precheck').be_called_times(1)
