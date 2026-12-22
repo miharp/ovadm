@@ -1,5 +1,5 @@
 {
-  "description": "Validate target readiness: OS family, Java version, port 8140, host firewall, NTP sync, and enough memory for OpenVox Server's heap; for an agent host, OS family and NTP sync only",
+  "description": "Validate target readiness: OS family, OpenVox Server packages for the platform, Java version, port 8140, host firewall, NTP sync, and enough memory for OpenVox Server's heap; for an agent host, OS family and NTP sync only",
   "input_method": "environment",
   "parameters": {
     "role": {
@@ -11,7 +11,7 @@
       "type": "Optional[Boolean]"
     },
     "ovox_major": {
-      "description": "The OpenVox major version about to be installed or upgraded to, when known. On 9 and later the server picks its own Java through a launcher, so the system java is not checked. A host where the launcher is already installed is checked against the Java it runs, whatever this says.",
+      "description": "The OpenVox major version about to be installed or upgraded to, when known. A platform that this major has no OpenVox Server packages for fails, such as Debian 12 for 9. On 9 and later the server picks its own Java through a launcher, so the system java is not checked. A host where the launcher is already installed is checked against the Java it runs, whatever this says.",
       "type": "Optional[Integer[8]]"
     }
   },

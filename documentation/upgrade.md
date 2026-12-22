@@ -195,6 +195,10 @@ bolt plan run ovadm::upgrade server_host=puppet7.example.com ovox_server_version
 
 Upgrade one major version at a time. A Puppet Server 7 host goes straight to OpenVox 8; OpenVox 7 is not needed in between. A Puppet Server 8 host moves to OpenVox 8 the same way.
 
+Before an upgrade to OpenVox 9, run [`ovadm::upgrade_check`](upgrade_check.md). It reports what the new major version needs of your settings, code and agents, and changes nothing, so it can run weeks ahead. `ovadm::upgrade` prints a line that names it and does not run it.
+
+The precheck runs on the server and on every compiler in `compiler_hosts`. It stops the plan, before anything is changed, when one of them is on a platform that the new major version has no OpenVox Server packages for, such as Debian 12 for 9.
+
 For each node on an older major version, or still running Puppet Server, the plan does what the upstream upgrade guides describe by hand:
 
 1. **Switches the package repository.** It installs the new major's release package (`openvox9-release`, say) and removes the release packages of other OpenVox and Puppet major versions. On Debian and Ubuntu the old one has to go first, since each ships the same apt preferences file. Nodes already on the target major keep their repository, so re-running the plan after a failure is safe.

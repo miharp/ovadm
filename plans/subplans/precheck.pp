@@ -11,8 +11,8 @@
 #
 # @param ovox_major
 #   The OpenVox major version about to be installed or upgraded to, when
-#   known. On 9 and later the server picks its own Java, so the system java is
-#   not checked
+#   known. A platform with no OpenVox Server packages for it fails. On 9 and
+#   later the server picks its own Java, so the system java is not checked
 #
 # @param role
 #   What the targets are about to become. `server` (also for compilers)

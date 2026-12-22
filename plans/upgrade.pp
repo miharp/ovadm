@@ -4,6 +4,12 @@
 # Puppet Server to OpenVox (7 to 8). The server is upgraded first, then the
 # compilers: all at once, or one at a time with `rolling`.
 #
+# The plan and its precheck see to the packages and to what the server and
+# each compiler need to run them. A new major version also changes what your
+# settings, code and agents may rely on, and `ovadm::upgrade_check` reports
+# that, read-only. This plan does not run it; on an upgrade to 9 it prints a
+# line that names it.
+#
 # The Puppet agent on the server and on every compiler named is disabled for
 # the whole upgrade (`puppet agent --disable`, after waiting for a run under
 # way to finish) and enabled again at the end, whether the upgrade succeeded
@@ -92,7 +98,27 @@ plan ovadm::upgrade(
     default => $ovox_major,
   }
 
-  run_plan('ovadm::subplans::precheck', { 'server_host' => $server_host, 'upgrade' => true, 'ovox_major' => $target_major })
+  # A new major version changes more than the packages. ovadm::upgrade_check
+  # reports what, for the majors listed here, and is named, not run: it is
+  # for the weeks before the upgrade.
+  $checked_majors = [9]
+  if $target_major in $checked_majors {
+    $current = run_task('ovadm::get_version', $server_host).first.value['version']
+    if $current =~ /\A(?:\d+:)?(\d+)\./ {
+      $current_major = Integer($1)
+      if $current_major < $target_major {
+        out::message("This is an upgrade to a new major version, ${current_major} to ${target_major}. ovadm::upgrade_check reports what that needs of your settings, code and agents, and changes nothing. See documentation/upgrade_check.md.")
+      }
+    }
+  }
+
+  # The compilers too: one on a platform with no packages for the target
+  # must stop the plan here, not after the server has been upgraded.
+  $precheck_hosts = $compiler_hosts ? {
+    undef   => $server_host,
+    default => [$server_host, $compiler_hosts],
+  }
+  run_plan('ovadm::subplans::precheck', { 'server_host' => $precheck_hosts, 'upgrade' => true, 'ovox_major' => $target_major })
 
   # Keep the agents out of the way from here to the end, on every server at
   # once: a scheduled run in the middle would apply whatever the site's code

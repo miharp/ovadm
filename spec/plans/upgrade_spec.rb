@@ -15,6 +15,8 @@ describe 'ovadm::upgrade' do
     execute_no_plan
     allow_task('ovadm::agent_disable').always_return(disabled)
     allow_task('ovadm::agent_enable').always_return(enabled)
+    # Asked on an upgrade to 9, to tell a new major version from a new release.
+    allow_task('ovadm::get_version').always_return('version' => '8.19.0-1+ubuntu24.04', 'package' => 'openvox-server')
   end
 
   let(:archive) { "/var/backups/openvox/openvox-backup-#{server}-20261022T120000Z.tar.gz" }
@@ -64,6 +66,37 @@ describe 'ovadm::upgrade' do
   end
 
   context 'Large topology (with compiler_hosts)' do
+    it 'prechecks the compilers with the server' do
+      allow_plan('ovadm::backup').always_return(backup_result)
+      expect_plan('ovadm::subplans::precheck')
+        .with_params('server_host' => [server, compiler], 'upgrade' => true, 'ovox_major' => 9)
+        .be_called_times(1)
+      allow_plan('ovadm::subplans::upgrade_server')
+      allow_plan('ovadm::subplans::upgrade_compilers')
+
+      result = run_plan('ovadm::upgrade', { 'server_host' => server, 'compiler_hosts' => compiler, 'ovox_server_version' => '9.0.0' })
+      expect(result).to be_ok
+    end
+
+    # The precheck subplan runs for real here: a stubbed plan that fails
+    # does not stop the plan that called it.
+    it 'changes nothing when a compiler fails the precheck' do
+      execute_any_plan
+      passed = { 'status' => 'pass', 'checks' => [{ 'check' => 'server_packages', 'status' => 'pass', 'detail' => 'ok' }] }
+      failed = { 'status' => 'fail', 'checks' => [{ 'check' => 'server_packages', 'status' => 'fail', 'detail' => 'No OpenVox Server 9 packages are built for Debian GNU/Linux 12 (bookworm)' }] }
+      expect_task('ovadm::precheck')
+        .with_params('upgrade' => true, 'ovox_major' => 9)
+        .return_for_targets(server => passed, compiler => failed)
+      expect_task('ovadm::agent_disable').not_be_called
+      expect_plan('ovadm::backup').not_be_called
+      expect_plan('ovadm::subplans::upgrade_server').not_be_called
+      expect_plan('ovadm::subplans::upgrade_compilers').not_be_called
+
+      result = run_plan('ovadm::upgrade', { 'server_host' => server, 'compiler_hosts' => compiler, 'ovox_server_version' => '9.0.0' })
+      expect(result).not_to be_ok
+      expect(result.value.message).to eq("Precheck failed on #{compiler}: server_packages: No OpenVox Server 9 packages are built for Debian GNU/Linux 12 (bookworm)")
+    end
+
     it 'also runs upgrade_compilers' do
       allow_plan('ovadm::backup').always_return(backup_result)
       expect_plan('ovadm::subplans::precheck').be_called_times(1)
@@ -240,7 +273,39 @@ describe 'ovadm::upgrade' do
   end
 
   context 'target major version' do
+    let(:pointer) do
+      'This is an upgrade to a new major version, 8 to 9. ovadm::upgrade_check reports what that needs of your settings, code and agents, ' \
+        'and changes nothing. See documentation/upgrade_check.md.'
+    end
+
     before(:each) { allow_plan('ovadm::backup').always_return(backup_result) }
+
+    it 'names ovadm::upgrade_check on an upgrade to a new major version, and does not run it' do
+      allow_plan('ovadm::subplans::precheck')
+      allow_plan('ovadm::subplans::upgrade_server')
+      expect_plan('ovadm::upgrade_check').not_be_called
+      expect_task('ovadm::upgrade_check').not_be_called
+      expect_out_message.with_params(pointer).be_called_times(1)
+
+      expect(run_plan('ovadm::upgrade', { 'server_host' => server, 'ovox_server_version' => '9.0.0' })).to be_ok
+    end
+
+    it 'does not name it on an upgrade within the major version' do
+      allow_plan('ovadm::subplans::precheck')
+      allow_plan('ovadm::subplans::upgrade_server')
+      allow_task('ovadm::get_version').always_return('version' => '9.0.0-1', 'package' => 'openvox-server')
+      expect_out_message.with_params(pointer).be_called_times(0)
+
+      expect(run_plan('ovadm::upgrade', { 'server_host' => server, 'ovox_server_version' => '9.1.0' })).to be_ok
+    end
+
+    it 'does not look up the version for a major ovadm::upgrade_check has no checks for' do
+      allow_plan('ovadm::subplans::precheck')
+      allow_plan('ovadm::subplans::upgrade_server')
+      expect_task('ovadm::get_version').not_be_called
+
+      expect(run_plan('ovadm::upgrade', { 'server_host' => server, 'ovox_server_version' => '8.19.0' })).to be_ok
+    end
 
     it 'prechecks in upgrade mode for the target major, so the Java check fits it' do
       expect_plan('ovadm::subplans::precheck')

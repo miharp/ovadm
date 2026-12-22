@@ -36,7 +36,7 @@
 * [`install_package`](#install_package): Install one package at a given version from the host's repositories, with dnf or apt-get. Reports already_installed when the host has it at t
 * [`install_server`](#install_server): Install or upgrade the openvox-server package from the configured repository, replacing puppetserver if it is installed; edited configuration
 * [`os_identification`](#os_identification): Detect OS family, name, version, and architecture
-* [`precheck`](#precheck): Validate target readiness: OS family, Java version, port 8140, host firewall, NTP sync, and enough memory for OpenVox Server's heap; for an a
+* [`precheck`](#precheck): Validate target readiness: OS family, OpenVox Server packages for the platform, Java version, port 8140, host firewall, NTP sync, and enough
 * [`select_java`](#select_java): Make sure the installed openvox-server has a supported Java: on 8, point the java alternative at Java 17 or 21 when the default is neither; o
 * [`server_cert_regen`](#server_cert_regen): Replace the CA host's own certificate with a new one from its own CA, for a server certificate that has expired: on a CA puppetserver generat
 * [`service_restart`](#service_restart): Restart the puppetserver service
@@ -605,7 +605,7 @@ Detect OS family, name, version, and architecture
 
 ### <a name="precheck"></a>`precheck`
 
-Validate target readiness: OS family, Java version, port 8140, host firewall, NTP sync, and enough memory for OpenVox Server's heap; for an agent host, OS family and NTP sync only
+Validate target readiness: OS family, OpenVox Server packages for the platform, Java version, port 8140, host firewall, NTP sync, and enough memory for OpenVox Server's heap; for an agent host, OS family and NTP sync only
 
 **Supports noop?** false
 
@@ -627,7 +627,7 @@ Check a host ovadm::upgrade is about to upgrade. A Java below the supported vers
 
 Data type: `Optional[Integer[8]]`
 
-The OpenVox major version about to be installed or upgraded to, when known. On 9 and later the server picks its own Java through a launcher, so the system java is not checked. A host where the launcher is already installed is checked against the Java it runs, whatever this says.
+The OpenVox major version about to be installed or upgraded to, when known. A platform that this major has no OpenVox Server packages for fails, such as Debian 12 for 9. On 9 and later the server picks its own Java through a launcher, so the system java is not checked. A host where the launcher is already installed is checked against the Java it runs, whatever this says.
 
 ### <a name="select_java"></a>`select_java`
 
@@ -1543,6 +1543,12 @@ Default value: `undef`
 Upgrades within a major version, to a new major version (8 to 9), and from
 Puppet Server to OpenVox (7 to 8). The server is upgraded first, then the
 compilers: all at once, or one at a time with `rolling`.
+
+The plan and its precheck see to the packages and to what the server and
+each compiler need to run them. A new major version also changes what your
+settings, code and agents may rely on, and `ovadm::upgrade_check` reports
+that, read-only. This plan does not run it; on an upgrade to 9 it prints a
+line that names it.
 
 The Puppet agent on the server and on every compiler named is disabled for
 the whole upgrade (`puppet agent --disable`, after waiting for a run under

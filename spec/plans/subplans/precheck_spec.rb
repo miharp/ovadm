@@ -24,6 +24,16 @@ describe 'ovadm::subplans::precheck' do
     expect(result.value.message).to match(/Precheck failed/)
   end
 
+  it 'fails the plan for one target of several, and names it' do
+    allow_task('ovadm::precheck').return_for_targets(
+      'ovox.example.com'       => { 'status' => 'pass', 'checks' => [{ 'check' => 'server_packages', 'status' => 'pass', 'detail' => 'ok' }] },
+      'compiler01.example.com' => { 'status' => 'fail', 'checks' => [{ 'check' => 'server_packages', 'status' => 'fail', 'detail' => 'No OpenVox Server 9 packages' }] }
+    )
+    result = run_plan('ovadm::subplans::precheck', 'server_host' => ['ovox.example.com', ['compiler01.example.com']], 'upgrade' => true, 'ovox_major' => 9)
+    expect(result).not_to be_ok
+    expect(result.value.message).to eq('Precheck failed on compiler01.example.com: server_packages: No OpenVox Server 9 packages')
+  end
+
   it 'succeeds and passes through warnings' do
     allow_task('ovadm::precheck').always_return(
       'status' => 'warn',
