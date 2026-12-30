@@ -11,10 +11,12 @@
 #   One or more compiler nodes (Large topology)
 #
 # @param ovox_version
-#   OpenVox Agent version (e.g. '8.26.2'); determines which major repo to enable
+#   OpenVox Agent version (e.g. '9.5.0'); determines which major repo to
+#   enable. With neither this nor ovox_server_version, the plan installs
+#   OpenVox 9.
 #
 # @param ovox_server_version
-#   Specific openvox-server version to install (e.g. '8.13.0'); omit for latest
+#   Specific openvox-server version to install (e.g. '9.3.0'); omit for latest
 #
 # @param dns_alt_names
 #   DNS alternative names to embed in the server certificate.
@@ -72,7 +74,7 @@ plan ovadm::install(
   # works it out, so that precheck checks the Java that major runs.
   $ovox_major = $ovox_version ? {
     undef   => $ovox_server_version ? {
-      undef   => 8,
+      undef   => 9,
       default => Integer($ovox_server_version.split('\.')[0]),
     },
     default => Integer($ovox_version.split('\.')[0]),

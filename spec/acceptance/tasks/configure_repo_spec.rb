@@ -11,6 +11,11 @@ RSpec.describe 'ovadm::configure_repo task' do
     expect(data['status']).to eq('success')
   end
 
+  it 'configures the OpenVox 9 repository when no major version is given' do
+    result = run_bolt_task('ovadm::configure_repo', {})
+    expect(result.result['repository_file']).to match(/openvox9-release\.(list|repo)\z/)
+  end
+
   it 'returns a repo_url pointing to voxpupuli.org' do
     result = run_bolt_task('ovadm::configure_repo', {})
     expect(result.result['repo_url']).to include('voxpupuli.org')
@@ -31,8 +36,8 @@ RSpec.describe 'ovadm::configure_repo task' do
     # name: the task can install from it, and the port in the repository file
     # shows that the file was pointed at the base URL given.
     after do
-      run_shell("sed -i 's#voxpupuli.org:443#voxpupuli.org#' /etc/apt/sources.list.d/openvox8-release.list " \
-                '/etc/yum.repos.d/openvox8-release.repo 2>/dev/null; true')
+      run_shell("sed -i 's#voxpupuli.org:443#voxpupuli.org#' /etc/apt/sources.list.d/openvox9-release.list " \
+                '/etc/yum.repos.d/openvox9-release.repo 2>/dev/null; true')
     end
 
     it 'downloads the release package from the mirror and points the repository file at it' do

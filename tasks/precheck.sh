@@ -40,7 +40,7 @@ fi
 # ovadm::upgrade_check has the same lists, among everything else a major
 # upgrade needs; keep the two in step.
 check_server_packages() {
-  local major="${PT_ovox_major:-}" release="${VERSION_ID:-}" key='' missing=''
+  local major="${PT_ovox_major:-}" release="${VERSION_ID:-}" key='' missing='' fallback=''
   case "${ID:-}" in
     ubuntu)                         key="ubuntu ${release}" ;;
     debian)                         key="debian ${release%%.*}" ;;
@@ -54,7 +54,8 @@ check_server_packages() {
       ;;
   esac
   case "$major" in
-    9) missing='|el 7|amazon 2|fedora 42|debian 11|debian 12|ubuntu 25.04|' ;;
+    # Each of these has OpenVox Server 8 packages.
+    9) missing='|el 7|amazon 2|fedora 42|debian 11|debian 12|ubuntu 25.04|' fallback=8 ;;
   esac
 
   local name="${PRETTY_NAME:-$key}"
@@ -66,7 +67,11 @@ check_server_packages() {
     detail="ovadm has no list of the platforms without OpenVox Server ${major} packages, so not checked"
   elif [ -n "$key" ] && [[ "$missing" == *"|${key}|"* ]]; then
     status='fail'
-    detail="No OpenVox Server ${major} packages are built for ${name}. Move the server to a supported platform first"
+    if [ "${PT_upgrade:-false}" = 'true' ]; then
+      detail="No OpenVox Server ${major} packages are built for ${name}. Move the server to a supported platform first"
+    else
+      detail="No OpenVox Server ${major} packages are built for ${name}. Use a supported platform, or install OpenVox ${fallback} by passing ovox_version or ovox_server_version"
+    fi
     pass=false
   else
     detail="${name} is not one of the platforms without OpenVox Server ${major} packages"

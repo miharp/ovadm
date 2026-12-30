@@ -5,6 +5,21 @@ Notable changes to ovadm are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html) — while ovadm is in
 0.x, a minor version may carry breaking changes.
 
+## [Unreleased]
+
+### Changed
+
+- `ovadm::install` installs OpenVox 9 when no version is given, where it
+  installed OpenVox 8. To install OpenVox 8, pass `ovox_server_version` or
+  `ovox_version` with a version from that line. Debian 12 needs one of
+  them: no OpenVox Server 9 packages are built for it, and the precheck now
+  says so and names the parameters. With `package_url` and no version, the
+  repository set up for the package's dependencies is OpenVox 9's too, so a
+  URL to an OpenVox 8 package needs `ovox_version` beside it. The
+  `ovadm::configure_repo` task run on its own follows the same default.
+  `ovadm::add_compiler`, `ovadm::add_agent` and `ovadm::upgrade` still go
+  by the version the server runs or the one given.
+
 ## [0.17.0] - 2026-12-22
 
 ### Added
@@ -672,6 +687,7 @@ covers the module as it stands.
 - CI: plan unit tests, acceptance tests on Rocky 9, Ubuntu 22.04, Ubuntu 24.04 and
   Debian 12, and an end-to-end install test covering both topologies.
 
+[Unreleased]: https://github.com/miharp/ovadm/compare/v0.17.0...HEAD
 [0.17.0]: https://github.com/miharp/ovadm/compare/v0.16.1...v0.17.0
 [0.16.1]: https://github.com/miharp/ovadm/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/miharp/ovadm/compare/v0.15.0...v0.16.0

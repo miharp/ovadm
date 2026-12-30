@@ -58,7 +58,7 @@ plan ovadm::add_compiler(
   # works it out, so that precheck checks the Java that major runs.
   $ovox_major = $ovox_version ? {
     undef   => $compiler_server_version ? {
-      undef   => 8,
+      undef   => 9,
       default => Integer($compiler_server_version.split('\.')[0]),
     },
     default => Integer($ovox_version.split('\.')[0]),

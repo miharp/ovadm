@@ -10,10 +10,10 @@
 #   The target node to install on
 #
 # @param ovox_version
-#   OpenVox Agent version (e.g. '8.26.2'); determines which major repo to enable (openvox8 vs openvox9)
+#   OpenVox Agent version (e.g. '9.5.0'); determines which major repo to enable (openvox8 vs openvox9, openvox9 when no version is given)
 #
 # @param ovox_server_version
-#   Specific openvox-server version to install (e.g. '8.13.0'); omit for latest
+#   Specific openvox-server version to install (e.g. '9.3.0'); omit for latest
 #
 # @param apt_base_url
 #   Base URL of an apt mirror to use instead of https://apt.voxpupuli.org
@@ -35,7 +35,7 @@ plan ovadm::subplans::install(
 ) {
   $ovox_major = $ovox_version ? {
     undef   => $ovox_server_version ? {
-      undef   => 8,
+      undef   => 9,
       default => Integer($ovox_server_version.split('\.')[0]),
     },
     default => Integer($ovox_version.split('\.')[0]),
