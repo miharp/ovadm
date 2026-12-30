@@ -102,18 +102,20 @@ The default is `false`, matching upstream, because auto-renewal is a contract wi
 
 | Parameter | Controls | Example |
 | --------- | -------- | ------- |
-| `ovox_server_version` | `openvox-server` package pinned to an exact version; omit for latest | `8.13.0` |
-| `ovox_version` | Selects the major package repo (`openvox8` vs `openvox9`); only needed when targeting a different major release line | `8.26.2` |
+| `ovox_server_version` | `openvox-server` package pinned to an exact version; omit for latest | `9.3.0` |
+| `ovox_version` | Selects the major package repo (`openvox8` vs `openvox9`); only needed when targeting a different major release line | `8.34.0` |
+
+Both parameters are optional. With neither, the plan installs the latest OpenVox Server 9. When `ovox_version` is omitted, the major repo is derived from `ovox_server_version`. If both are set, they should target the same major line.
 
 To pin a specific server version:
 
 ```bash
 bolt plan run ovadm::install \
   server_host=ovox-server.example.com \
-  ovox_server_version=8.13.0
+  ovox_server_version=9.3.0
 ```
 
-Both parameters are optional. When `ovox_version` is omitted, the major repo is derived from `ovox_server_version` (or defaults to openvox8). If both are set, they should target the same major line.
+To install OpenVox 8, pass a version from that line: `ovox_server_version=8.19.0` for that release, or `ovox_version=8.34.0` for the latest OpenVox Server 8. Debian 12 needs one of them, because no OpenVox Server 9 packages are built for it and the precheck stops the install there.
 
 ## Environment
 
@@ -179,7 +181,7 @@ bolt plan run ovadm::install \
   package_url=https://s3.example.com/openvox-server-9.0.0-....el9.noarch.rpm
 ```
 
-When `package_url` is set, the package repo is still configured for dependency resolution (the server package's dependencies, like `openvox-agent`, are pulled from the repo). The server package itself is installed from the provided URL. `ovox_server_version` and the mirror URL parameters are ignored.
+When `package_url` is set, the package repo is still configured for dependency resolution (the server package's dependencies, like `openvox-agent`, are pulled from the repo). The server package itself is installed from the provided URL. `ovox_server_version` and the mirror URL parameters are ignored. The repo is OpenVox 9's unless `ovox_version` says otherwise, so pass `ovox_version` with a URL to an OpenVox 8 package.
 
 ## Using a parameter file
 

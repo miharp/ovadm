@@ -42,7 +42,7 @@ describe 'ovadm::subplans::agent_install' do
 
   it 'forwards apt_base_url to configure_repo when provided' do
     expect_task('ovadm::configure_repo')
-      .with_params('ovox_major' => 8, 'apt_base_url' => 'https://packages.example.com/vox-apt')
+      .with_params('ovox_major' => 9, 'apt_base_url' => 'https://packages.example.com/vox-apt')
       .always_return('status' => 'success')
 
     run_plan('ovadm::subplans::agent_install', params.merge(
@@ -52,7 +52,7 @@ describe 'ovadm::subplans::agent_install' do
 
   it 'forwards yum_base_url to configure_repo when provided' do
     expect_task('ovadm::configure_repo')
-      .with_params('ovox_major' => 8, 'yum_base_url' => 'https://packages.example.com/vox-yum')
+      .with_params('ovox_major' => 9, 'yum_base_url' => 'https://packages.example.com/vox-yum')
       .always_return('status' => 'success')
 
     run_plan('ovadm::subplans::agent_install', params.merge(
@@ -63,7 +63,7 @@ describe 'ovadm::subplans::agent_install' do
   it 'forwards both URL params to configure_repo when provided' do
     expect_task('ovadm::configure_repo')
       .with_params(
-        'ovox_major'   => 8,
+        'ovox_major'   => 9,
         'apt_base_url' => 'https://packages.example.com/vox-apt',
         'yum_base_url' => 'https://packages.example.com/vox-yum',
       )
@@ -73,5 +73,23 @@ describe 'ovadm::subplans::agent_install' do
       'apt_base_url' => 'https://packages.example.com/vox-apt',
       'yum_base_url' => 'https://packages.example.com/vox-yum',
     ))
+  end
+
+  it 'sets up the OpenVox 9 repository when no version is given' do
+    expect_task('ovadm::configure_repo').with_params('ovox_major' => 9).always_return('status' => 'success')
+
+    run_plan('ovadm::subplans::agent_install', params)
+  end
+
+  it 'sets up the repository of the major ovox_server_version names' do
+    expect_task('ovadm::configure_repo').with_params('ovox_major' => 8).always_return('status' => 'success')
+
+    run_plan('ovadm::subplans::agent_install', params.merge('ovox_server_version' => '8.19.0'))
+  end
+
+  it 'sets up the repository of the major ovox_version names' do
+    expect_task('ovadm::configure_repo').with_params('ovox_major' => 8).always_return('status' => 'success')
+
+    run_plan('ovadm::subplans::agent_install', params.merge('ovox_version' => '8.34.0'))
   end
 end

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-OVOX_MAJOR="${PT_ovox_major:-8}"
+OVOX_MAJOR="${PT_ovox_major:-9}"
 FIPS="${PT_fips:-}"
 APT_BASE_URL="${PT_apt_base_url:-https://apt.voxpupuli.org}"
 YUM_BASE_URL="${PT_yum_base_url:-https://yum.voxpupuli.org}"

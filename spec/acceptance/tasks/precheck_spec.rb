@@ -67,8 +67,11 @@ RSpec.describe 'ovadm::precheck task' do
       result = run_bolt_task('ovadm::precheck', 'ovox_major' => 9).result
       check = result['checks'].find { |c| c['check'] == 'server_packages' }
       if debian12
-        expect(check).to include('status' => 'fail', 'detail' => 'No OpenVox Server 9 packages are built for Debian GNU/Linux 12 (bookworm). Move the server to a supported platform first')
+        expect(check).to include('status' => 'fail', 'detail' => 'No OpenVox Server 9 packages are built for Debian GNU/Linux 12 (bookworm). ' \
+                                                                 'Use a supported platform, or install OpenVox 8 by passing ovox_version or ovox_server_version')
         expect(result['status']).to eq('fail')
+        upgrade = run_bolt_task('ovadm::precheck', 'ovox_major' => 9, 'upgrade' => true).result['checks'].find { |c| c['check'] == 'server_packages' }
+        expect(upgrade).to include('status' => 'fail', 'detail' => 'No OpenVox Server 9 packages are built for Debian GNU/Linux 12 (bookworm). Move the server to a supported platform first')
       else
         expect(check).to include('status' => 'pass', 'detail' => a_string_matching(/is not one of the platforms without OpenVox Server 9 packages/))
       end
@@ -77,7 +80,8 @@ RSpec.describe 'ovadm::precheck task' do
     it 'goes by the release of an Enterprise Linux rebuild, and by the whole release of Ubuntu' do
       centos7 = as_platform(%(NAME="CentOS Linux"\nVERSION_ID="7"\nID="centos"\nID_LIKE="rhel fedora"\nPRETTY_NAME="CentOS Linux 7 (Core)"\n), 'ovox_major' => 9)
       expect(centos7['checks'].find { |c| c['check'] == 'server_packages' }).to include(
-        'status' => 'fail', 'detail' => 'No OpenVox Server 9 packages are built for CentOS Linux 7 (Core). Move the server to a supported platform first'
+        'status' => 'fail', 'detail' => 'No OpenVox Server 9 packages are built for CentOS Linux 7 (Core). ' \
+                                        'Use a supported platform, or install OpenVox 8 by passing ovox_version or ovox_server_version'
       )
       expect(centos7['status']).to eq('fail')
 

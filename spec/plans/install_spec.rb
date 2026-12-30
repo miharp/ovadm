@@ -30,18 +30,29 @@ describe 'ovadm::install' do
 
   context 'with an OpenVox version' do
     it 'prechecks for the major version it installs' do
-      expect_plan('ovadm::subplans::precheck').with_params('server_host' => server, 'ovox_major' => 9).be_called_times(1)
+      expect_plan('ovadm::subplans::precheck').with_params('server_host' => server, 'ovox_major' => 8).be_called_times(1)
       allow_plan('ovadm::subplans::install')
       allow_plan('ovadm::subplans::configure')
       allow_task('ovadm::set_csr_attributes').always_return('status' => 'success')
       allow_task('ovadm::wait_until_service_ready')
 
-      result = run_plan('ovadm::install', { 'server_host' => server, 'ovox_server_version' => '9.0.1' })
+      result = run_plan('ovadm::install', { 'server_host' => server, 'ovox_server_version' => '8.19.0' })
       expect(result).to be_ok
     end
 
-    it 'prechecks for OpenVox 8 when no version is given' do
+    it 'goes by ovox_version when only that is given' do
       expect_plan('ovadm::subplans::precheck').with_params('server_host' => server, 'ovox_major' => 8).be_called_times(1)
+      allow_plan('ovadm::subplans::install')
+      allow_plan('ovadm::subplans::configure')
+      allow_task('ovadm::set_csr_attributes').always_return('status' => 'success')
+      allow_task('ovadm::wait_until_service_ready')
+
+      result = run_plan('ovadm::install', { 'server_host' => server, 'ovox_version' => '8.34.0' })
+      expect(result).to be_ok
+    end
+
+    it 'prechecks for OpenVox 9 when no version is given' do
+      expect_plan('ovadm::subplans::precheck').with_params('server_host' => server, 'ovox_major' => 9).be_called_times(1)
       allow_plan('ovadm::subplans::install')
       allow_plan('ovadm::subplans::configure')
       allow_task('ovadm::set_csr_attributes').always_return('status' => 'success')

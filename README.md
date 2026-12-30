@@ -17,7 +17,7 @@ ovadm is an [OpenBolt](https://github.com/OpenVoxProject/openbolt) module for de
 
 - [OpenBolt](https://github.com/OpenVoxProject/openbolt) >= 5.0.0 (gem: `gem install openbolt`)
 - Ruby >= 3.2 (for the test suite - use rbenv or equivalent, not the system Ruby)
-- A supported Linux target: Rocky Linux 9, Ubuntu 22.04, Ubuntu 24.04, Debian 12 (tested in CI); AlmaLinux 9 and 10 (tested by hand on cloud VMs)
+- A supported Linux target: Rocky Linux 9, Ubuntu 22.04, Ubuntu 24.04, Debian 12 (tested in CI); AlmaLinux 9 and 10 (tested by hand on cloud VMs). Debian 12 has OpenVox Server 8 packages only, so give an OpenVox 8 version there
 - Java 17 or 21 for OpenVox Server 8, or 21 or 25 for OpenVox Server 9, on the target - installed automatically as a dependency of `openvox-server`
 - At least 2,253 MB of memory on the server and each compiler: OpenVox Server refuses to start on less than 1.1 times its heap, which is 2 GB as packaged. The precheck fails below that
 
@@ -60,6 +60,8 @@ Releases are listed on the [releases page](https://github.com/miharp/ovadm/relea
 ```bash
 bolt plan run ovadm::install server_host=ovox-server.example.com
 ```
+
+That installs the latest OpenVox Server 9. For OpenVox 8, add a version, such as `ovox_server_version=8.19.0`.
 
 Copy `inventory.yaml.example` to `inventory.yaml` and fill in your target details before running any plan.
 

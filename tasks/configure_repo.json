@@ -3,7 +3,7 @@
   "input_method": "environment",
   "parameters": {
     "ovox_major": {
-      "description": "OpenVox major version (e.g. 8)",
+      "description": "OpenVox major version (e.g. 8). Defaults to 9",
       "type": "Optional[Integer]"
     },
     "apt_base_url": {

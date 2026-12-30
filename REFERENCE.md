@@ -497,7 +497,7 @@ Configure the OpenVox package repository for this OS, removing the release packa
 
 Data type: `Optional[Integer]`
 
-OpenVox major version (e.g. 8)
+OpenVox major version (e.g. 8). Defaults to 9
 
 ##### `apt_base_url`
 
@@ -1189,7 +1189,9 @@ Default value: `undef`
 
 Data type: `Optional[String[1]]`
 
-OpenVox Agent version (e.g. '8.26.2'); determines which major repo to enable
+OpenVox Agent version (e.g. '9.5.0'); determines which major repo to
+enable. With neither this nor ovox_server_version, the plan installs
+OpenVox 9.
 
 Default value: `undef`
 
@@ -1197,7 +1199,7 @@ Default value: `undef`
 
 Data type: `Optional[String[1]]`
 
-Specific openvox-server version to install (e.g. '8.13.0'); omit for latest
+Specific openvox-server version to install (e.g. '9.3.0'); omit for latest
 
 Default value: `undef`
 
